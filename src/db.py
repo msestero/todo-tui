@@ -112,9 +112,11 @@ class Store:
     # ------------------------------------------------------------------ tasks
 
     def list_tasks(self) -> list[Task]:
-        """Main tasks in order, each with its subtasks in order."""
+        """Open main tasks in order, each with its open subtasks in order.
+        Done tasks are in the trash (`list_done`), not in the list."""
         rows = self.conn.execute(
-            f"SELECT {_TASK_COLUMNS} FROM tasks ORDER BY position, created_at, rowid"
+            f"SELECT {_TASK_COLUMNS} FROM tasks WHERE done_at IS NULL "
+            "ORDER BY position, created_at, rowid"
         ).fetchall()
         tasks = [_row_to_task(r) for r in rows]
         mains = [t for t in tasks if t.parent_id is None]
@@ -124,7 +126,9 @@ class Store:
                 by_id[t.parent_id].subtasks.append(t)
         return mains
 
-    def get(self, task_id: str) -> Task | None:
+    def get(self, task_id: str, *, include_done_subtasks: bool = False) -> Task | None:
+        """Any task, done or not. A main task comes with its open subtasks
+        (all of them with include_done_subtasks)."""
         row = self.conn.execute(
             f"SELECT {_TASK_COLUMNS} FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
@@ -132,21 +136,62 @@ class Store:
             return None
         task = _row_to_task(row)
         if task.is_main:
-            task.subtasks = self._subtasks(task.id)
+            task.subtasks = self._subtasks(task.id, include_done=include_done_subtasks)
         return task
 
-    def _subtasks(self, parent_id: str) -> list[Task]:
+    def _subtasks(self, parent_id: str, *, include_done: bool = False) -> list[Task]:
+        where = "" if include_done else " AND done_at IS NULL"
         rows = self.conn.execute(
-            f"SELECT {_TASK_COLUMNS} FROM tasks WHERE parent_id = ? "
+            f"SELECT {_TASK_COLUMNS} FROM tasks WHERE parent_id = ?{where} "
             "ORDER BY position, created_at, rowid",
             (parent_id,),
         ).fetchall()
         return [_row_to_task(r) for r in rows]
 
+    def list_done(self) -> list[tuple[Task, Task | None]]:
+        """The task trash: done tasks, newest first, as (task, parent) where
+        parent is None for a main task. Subtasks finished together with their
+        main task (same done_at) are left out: restoring the main task brings
+        them back."""
+        rows = self.conn.execute(
+            f"SELECT {_TASK_COLUMNS} FROM tasks WHERE done_at IS NOT NULL "
+            "ORDER BY done_at DESC, rowid DESC"
+        ).fetchall()
+        done = [_row_to_task(r) for r in rows]
+        parents: dict[str, Task | None] = {}
+        out: list[tuple[Task, Task | None]] = []
+        for task in done:
+            if task.is_main:
+                task.subtasks = [
+                    s
+                    for s in self._subtasks(task.id, include_done=True)
+                    if s.done_at == task.done_at
+                ]
+                out.append((task, None))
+                continue
+            if task.parent_id not in parents:
+                parents[task.parent_id] = self.get(task.parent_id)
+            parent = parents[task.parent_id]
+            if parent is not None and parent.done_at == task.done_at:
+                continue  # bundled with its main task
+            out.append((task, parent))
+        return out
+
+    def delete_done_before(self, cutoff_iso: str) -> list[str]:
+        """Permanently delete tasks done before the cutoff (a main task takes
+        its subtasks with it). Returns the deleted ids."""
+        rows = self.conn.execute(
+            "SELECT id FROM tasks WHERE done_at IS NOT NULL AND done_at < ?", (cutoff_iso,)
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+        with self.conn:
+            self.conn.executemany("DELETE FROM tasks WHERE id = ?", [(i,) for i in ids])
+        return ids
+
     def find_by_title(self, title: str) -> Task | None:
         """The main task with this title (herdr workspaces are labelled by it)."""
         row = self.conn.execute(
-            "SELECT id FROM tasks WHERE parent_id IS NULL AND title = ? "
+            "SELECT id FROM tasks WHERE parent_id IS NULL AND title = ? AND done_at IS NULL "
             "ORDER BY position, rowid LIMIT 1",
             (title,),
         ).fetchone()

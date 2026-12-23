@@ -53,6 +53,13 @@ class FakeSessions(types.ModuleType):
     def purge_expired(self, store, *, days=30, now=None):
         return list(self.purged)
 
+    def purge_expired_tasks(self, store, *, days=30, now=None):
+        return list(getattr(self, "purged_tasks", []))
+
+    def delete_session(self, store, session_id):
+        self.deleted = [*getattr(self, "deleted", []), session_id]
+        return self.trash.pop(session_id, None) is not None
+
 
 class FakeSync(types.ModuleType):
     def __init__(self, folder: Path):
@@ -103,20 +110,23 @@ class FakeImport(types.ModuleType):
 
 
 class FakeLauncher:
-    """Stands in for the herdr-facing launcher calls flows makes."""
+    """Stands in for the herdr-facing launcher calls flows makes. Keeps a
+    tiny model of one workspace "w1": its tabs and which agents run where."""
 
     def __init__(self):
-        self.opened: list[tuple] = []
         self.closed_rows: list[launcher.Target] = []
         self.closed_ws: list[str] = []
         self.row_outcome = "closed"
         self.ws_outcome = "closed"
-        self.open_outcome = "ready"
+        self.start_outcome = "ready"
         self.contexts: dict[str, str] = {}
-
-    def open_row(self, target, folders, args):
-        self.opened.append((target, list(folders), list(args)))
-        return self.open_outcome
+        self.tabs: list[dict] = [{"tab_id": "w1:t1", "label": "1"}]
+        self.created_tabs: list[tuple[str, list[str]]] = []
+        self.renamed: list[tuple[str, str]] = []
+        self.focused: list[tuple[str, str]] = []
+        self.agents: dict[str, launcher.LiveAgent] = {}
+        self.started: list[tuple[str, str, list[str]]] = []
+        self.workspace_labels = {"w1": "Main"}
 
     def close_row(self, target):
         self.closed_rows.append(target)
@@ -129,6 +139,47 @@ class FakeLauncher:
     def write_context(self, row_id, text):
         self.contexts[row_id] = text
         return Path(f"/ctx/{row_id}.md")
+
+    def ensure_server(self):
+        return None
+
+    def list_tabs(self, workspace_id):
+        return list(self.tabs)
+
+    def rename_tab(self, tab_id, label):
+        self.renamed.append((tab_id, label))
+        for tab in self.tabs:
+            if tab["tab_id"] == tab_id:
+                tab["label"] = label
+
+    def create_task_tab(self, workspace_id, label, folders):
+        tab_id = f"w1:t{len(self.tabs) + 1}"
+        self.tabs.append({"tab_id": tab_id, "label": label})
+        self.created_tabs.append((label, list(folders)))
+        return tab_id, f"pane-{tab_id}"
+
+    def root_pane(self, workspace_id, tab_id):
+        return f"pane-{tab_id}"
+
+    def focus(self, workspace_id, tab_id):
+        self.focused.append((workspace_id, tab_id))
+
+    def find_agent(self, name):
+        return self.agents.get(name)
+
+    def start_agent(self, name, pane, args):
+        self.started.append((name, pane, list(args)))
+        return self.start_outcome
+
+    def _herdr(self, *args, **kwargs):
+        if args[:2] == ("workspace", "get"):
+            if args[2] not in self.workspace_labels:
+                raise launcher.HerdrError("not found", "workspace_not_found")
+            return {"workspace": {"label": self.workspace_labels[args[2]]}}
+        raise AssertionError(f"unexpected herdr call {args}")
+
+    def tab_of(self, label):
+        return next(t["tab_id"] for t in self.tabs if t["label"] == label)
 
 
 @pytest.fixture
@@ -143,7 +194,11 @@ def env(tmp_path, monkeypatch):
     (tmp_path / "task-folder").mkdir()
     for name in ("sessions", "sync", "context", "import_json"):
         monkeypatch.setitem(sys.modules, name, getattr(fakes, name))
-    for name in ("open_row", "close_row", "close_workspace", "write_context"):
+    for name in (
+        "close_row", "close_workspace", "write_context", "ensure_server", "list_tabs",
+        "rename_tab", "create_task_tab", "root_pane", "focus", "find_agent", "start_agent",
+        "_herdr",
+    ):  # fmt: skip
         monkeypatch.setattr(launcher, name, getattr(fakes.launcher, name))
     store = Store(tmp_path / "todo.db")
     fakes.store = store
@@ -225,49 +280,58 @@ def test_set_collapsed_from_subtask_folds_parent_and_syncs(env, monkeypatch):
     assert synced == [1]
 
 
-def test_open_fresh_main_mints_session_and_starts_claude(env):
+def test_open_fresh_main_uses_first_tab_mints_session_and_starts_claude(env):
     main = flows.add_main(env.store, "Main")
     assert flows.open_session(env.store, main.id) == "ready"
     sid = env.store.get(main.id).session_id
     assert sid
-    target, folders, args = env.launcher.opened[0]
-    assert target == launcher.Target("Main", "Main", f"todo-{main.id}")
-    assert folders == [str(env.sync.folder)]
+    assert env.launcher.renamed == [("w1:t1", "Main")]  # the workspace's first tab
+    assert env.launcher.focused == [("w1", "w1:t1")]
+    name, pane, args = env.launcher.started[0]
+    assert (name, pane) == (f"todo-{main.id}", "pane-w1:t1")
     assert args[:2] == ["--session-id", sid]
     assert args[-2:] == ["--append-system-prompt-file", f"/ctx/{main.id}.md"]
     assert env.context.agents_md == ["Main"]
     assert env.context.built == [("Main", None)]
 
 
-def test_open_sub_resumes_in_parent_workspace_with_goal(env):
+def test_open_sub_builds_tabs_and_resumes_in_its_own_tab(env):
     main = flows.add_main(env.store, "Main")
     sub = flows.add_sub(env.store, main.id, "Part", session_id="s-part")
+    flows.add_sub(env.store, main.id, "Other")
     flows.open_session(env.store, sub.id)
-    target, _, args = env.launcher.opened[0]
-    assert target == launcher.Target("Main", "Part", f"todo-{sub.id}")
+    assert [t["label"] for t in env.launcher.tabs] == ["Main", "Part", "Other"]
+    assert env.launcher.focused == [("w1", env.launcher.tab_of("Part"))]
+    name, pane, args = env.launcher.started[0]
+    assert name == f"todo-{sub.id}" and pane == f"pane-{env.launcher.tab_of('Part')}"
     assert args[:2] == ["--resume", "s-part"]
     assert env.context.built == [("Main", "Part")]
     assert ("sync_task", "Main") in env.sync.calls
 
 
-def test_prepare_session_gives_claude_command_in_main_folder(env):
+def test_layout_reuses_existing_tabs_by_label(env):
     main = flows.add_main(env.store, "Main")
-    sub = flows.add_sub(env.store, main.id, "Part")
-    launch = flows.prepare_session(env.store, sub.id)
-    sid = env.store.get(sub.id).session_id
-    assert launch.cwd == str(env.sync.folder)
-    assert launch.argv[:3] == ["claude", "--session-id", sid]
-    assert launch.argv[-2:] == ["--append-system-prompt-file", f"/ctx/{sub.id}.md"]
-    assert env.context.built == [("Main", "Part")]
-    assert env.launcher.opened == []  # no herdr tab: the popup runs the command
+    flows.add_sub(env.store, main.id, "Part")
+    env.launcher.tabs = [{"tab_id": "w1:t1", "label": "Main"}, {"tab_id": "w1:t7", "label": "Part"}]
+    tabs = flows.layout(env.store, env.store.get(main.id), "w1")
+    assert set(tabs.values()) == {"w1:t1", "w1:t7"}
+    assert env.launcher.created_tabs == [] and env.launcher.renamed == []
 
 
-def test_prepare_session_resumes_and_restores_from_trash(env):
-    main = flows.add_main(env.store, "Main", session_id="s-main")
-    env.sessions.trash["s-main"] = {}
-    launch = flows.prepare_session(env.store, main.id)
-    assert launch.argv[1:3] == ["--resume", "s-main"]
-    assert env.sessions.restored == ["s-main"]
+def test_layout_creates_main_tab_when_every_tab_belongs_to_a_subtask(env):
+    main = flows.add_main(env.store, "Main")
+    flows.add_sub(env.store, main.id, "Part")
+    env.launcher.tabs = [{"tab_id": "w1:t1", "label": "Part"}]
+    flows.layout(env.store, env.store.get(main.id), "w1")
+    assert [label for label, _ in env.launcher.created_tabs] == ["Main"]
+
+
+def test_open_running_task_just_switches(env):
+    main = flows.add_main(env.store, "Main")
+    env.launcher.agents[f"todo-{main.id}"] = launcher.LiveAgent("idle", "w1", "w1:t5")
+    assert flows.open_session(env.store, main.id) == "switched"
+    assert env.launcher.focused == [("w1", "w1:t5")]
+    assert env.launcher.started == []
 
 
 def test_open_restores_trashed_session_first(env):
@@ -278,33 +342,95 @@ def test_open_restores_trashed_session_first(env):
     assert env.sessions.restored == ["s-part"]
 
 
-def test_open_adds_extra_existing_folders(env, tmp_path):
+def test_new_tabs_get_extra_existing_folders(env, tmp_path):
     extra = tmp_path / "extra"
     extra.mkdir()
     main = flows.add_main(env.store, "Main", folders=[str(env.sync.folder), str(extra), "/nope"])
-    flows.open_session(env.store, main.id)
-    assert env.launcher.opened[0][1] == [str(env.sync.folder), str(extra)]
+    sub = flows.add_sub(env.store, main.id, "Part")
+    flows.open_session(env.store, sub.id)
+    assert env.launcher.created_tabs == [("Part", [str(env.sync.folder), str(extra)])]
 
 
-def test_open_rejects_unsupported_agent(env):
+def test_open_rejects_unsupported_agent_and_trashed_tasks(env):
     main = flows.add_main(env.store, "Main")
     env.store.update_task(main.id, agent_kind="codex")
     with pytest.raises(ValueError, match="codex"):
         flows.open_session(env.store, main.id)
+    other = flows.add_main(env.store, "Other")
+    flows.complete(env.store, other.id)
+    with pytest.raises(ValueError, match="trash"):
+        flows.open_session(env.store, other.id)
 
 
-# ---------------------------------------------------------------- complete
+def test_start_lock_held_elsewhere_means_switched(env):
+    main = flows.add_main(env.store, "Main")
+    with flows._start_lock(main.id) as first:
+        assert first
+        task = env.store.get(main.id)
+        assert flows.start_in_tab(env.store, task, task, "w1", "w1:t1") == "switched"
+    assert env.launcher.started == []
 
 
-def test_complete_sub_closes_tab_and_trashes_session(env):
+# ---------------------------------------------------------------- tab focus hook
+
+
+def test_tab_focus_on_todo_workspace_starts_that_tabs_task(env):
+    main = flows.add_main(env.store, "Main")
+    sub = flows.add_sub(env.store, main.id, "Part")
+    flows.layout(env.store, env.store.get(main.id), "w1")
+    outcome = flows.on_tab_focused(env.store, "w1", env.launcher.tab_of("Part"))
+    assert outcome == "ready"
+    assert [name for name, _, _ in env.launcher.started] == [f"todo-{sub.id}"]
+    assert env.launcher.focused == []  # the hook never moves focus
+
+
+def test_tab_focus_on_running_task_does_nothing(env):
+    main = flows.add_main(env.store, "Main")
+    env.launcher.agents[f"todo-{main.id}"] = launcher.LiveAgent("idle", "w1", "w1:t1")
+    assert flows.on_tab_focused(env.store, "w1", "w1:t1") == "switched"
+    assert env.launcher.started == []
+
+
+def test_tab_focus_outside_todos_is_ignored(env):
+    env.launcher.workspace_labels["w2"] = "~"
+    flows.add_main(env.store, "Main")
+    assert flows.on_tab_focused(env.store, "w2", "w2:t1") is None
+    assert flows.on_tab_focused(env.store, "w9", "w9:t1") is None
+    assert env.launcher.started == []
+
+
+def test_tab_focus_on_unrelated_tab_in_todo_workspace_is_ignored(env):
+    main = flows.add_main(env.store, "Main")
+    env.launcher.tabs = [
+        {"tab_id": "w1:t1", "label": "Main"},
+        {"tab_id": "w1:t2", "label": "scratch"},
+    ]
+    assert flows.on_tab_focused(env.store, "w1", "w1:t2") is None
+    assert env.launcher.started == []
+    del main
+
+
+# ---------------------------------------------------------------- done / trash / restore
+
+
+def test_complete_sub_closes_tab_trashes_session_and_leaves_list(env):
     main = flows.add_main(env.store, "Main")
     sub = flows.add_sub(env.store, main.id, "Part", session_id="s-part")
     flows.add_sub(env.store, main.id, "Other")
     result = flows.complete(env.store, sub.id)
-    assert result.closed and "Part" in result.message
+    assert result.closed and "Part" in result.message and "trash" in result.message
     assert env.store.get(sub.id).done
+    assert [s.title for s in env.store.get(main.id).subtasks] == ["Other"]
     assert env.sessions.trash["s-part"]["parent_title"] == "Main"
     assert env.launcher.closed_rows == [launcher.Target("Main", "Part", f"todo-{sub.id}")]
+
+
+def test_completing_last_sub_keeps_main(env):
+    main = flows.add_main(env.store, "Main", session_id="s-main")
+    sub = flows.add_sub(env.store, main.id, "Part")
+    flows.complete(env.store, sub.id)
+    assert not env.store.get(main.id).done
+    assert env.launcher.closed_ws == []
 
 
 def test_complete_sub_refused_while_claude_busy(env):
@@ -317,35 +443,22 @@ def test_complete_sub_refused_while_claude_busy(env):
     assert "s-part" not in env.sessions.trash
 
 
-def test_completing_last_sub_completes_main(env):
+def test_complete_main_moves_it_and_open_subs_to_trash_together(env):
     main = flows.add_main(env.store, "Main", session_id="s-main")
-    sub = flows.add_sub(env.store, main.id, "Part", session_id="s-part")
-    result = flows.complete(env.store, sub.id)
-    assert result.closed
-    assert env.store.get(main.id) is None
-    assert set(env.sessions.trash) == {"s-main", "s-part"}
-    assert env.launcher.closed_ws == ["Main"]
-
-
-def test_last_sub_done_but_main_busy_keeps_main(env):
-    main = flows.add_main(env.store, "Main", session_id="s-main")
-    sub = flows.add_sub(env.store, main.id, "Part")
-    env.launcher.ws_outcome = "busy"
-    result = flows.complete(env.store, sub.id)
-    assert env.store.get(sub.id).done
-    assert env.store.get(main.id) is not None
-    assert "busy" in result.message
-
-
-def test_complete_main_trashes_all_sessions_and_removes_task(env):
-    main = flows.add_main(env.store, "Main", session_id="s-main")
+    done_before = flows.add_sub(env.store, main.id, "Early")
+    flows.complete(env.store, done_before.id)
     flows.add_sub(env.store, main.id, "A", session_id="s-a")
     flows.add_sub(env.store, main.id, "B")
     result = flows.complete(env.store, main.id)
     assert result.closed
     assert env.store.list_tasks() == []
+    assert env.launcher.closed_ws == ["Main"]
     assert set(env.sessions.trash) == {"s-main", "s-a"}
-    assert env.sessions.trash["s-main"]["parent_title"] is None
+    trash = env.store.list_done()
+    assert [(t.title, sorted(s.title for s in t.subtasks)) for t, _ in trash] == [
+        ("Main", ["A", "B"]),
+        ("Early", []),
+    ]
 
 
 def test_complete_main_refused_while_busy(env):
@@ -353,7 +466,7 @@ def test_complete_main_refused_while_busy(env):
     env.launcher.ws_outcome = "busy"
     result = flows.complete(env.store, main.id)
     assert not result.closed
-    assert env.store.get(main.id) is not None
+    assert not env.store.get(main.id).done
     assert env.sessions.trash == {}
 
 
@@ -374,41 +487,59 @@ def test_already_trashed_session_not_trashed_twice(env):
     assert env.sessions.trash["s-a"] == {"task_title": "earlier"}
 
 
-def test_uncomplete_sub(env):
+def test_delete_is_done(env):
+    assert flows.delete is flows.complete
+
+
+def test_restore_sub_back_under_its_main(env):
     main = flows.add_main(env.store, "Main")
     sub = flows.add_sub(env.store, main.id, "Part")
-    flows.add_sub(env.store, main.id, "Other")
     flows.complete(env.store, sub.id)
-    assert not flows.uncomplete(env.store, sub.id).done
-    with pytest.raises(ValueError):
-        flows.uncomplete(env.store, main.id)
+    assert not flows.restore(env.store, sub.id).done
+    assert [s.title for s in env.store.get(main.id).subtasks] == ["Part"]
 
 
-# ---------------------------------------------------------------- delete
-
-
-def test_delete_sub_removes_it_and_trashes_session(env):
+def test_restore_main_brings_back_subs_finished_with_it_only(env):
     main = flows.add_main(env.store, "Main")
-    sub = flows.add_sub(env.store, main.id, "Part", session_id="s-part")
-    result = flows.delete(env.store, sub.id)
-    assert result.closed
-    assert env.store.get(sub.id) is None
-    assert "s-part" in env.sessions.trash
+    early = flows.add_sub(env.store, main.id, "Early")
+    flows.complete(env.store, early.id)
+    env.store.update_task(early.id, done_at="2026-01-01T00:00:00+00:00")
+    flows.add_sub(env.store, main.id, "Late")
+    flows.complete(env.store, main.id)
+    flows.restore(env.store, main.id)
+    assert [s.title for s in env.store.get(main.id).subtasks] == ["Late"]
+    assert [t.title for t, _ in env.store.list_done()] == ["Early"]
 
 
-def test_delete_main_like_complete(env):
+def test_restore_sub_of_trashed_main_restores_the_main(env):
+    main = flows.add_main(env.store, "Main")
+    early = flows.add_sub(env.store, main.id, "Early")
+    flows.complete(env.store, early.id)
+    env.store.update_task(early.id, done_at="2026-01-01T00:00:00+00:00")
+    flows.complete(env.store, main.id)
+    flows.restore(env.store, early.id)
+    assert [t.title for t in env.store.list_tasks()] == ["Main"]
+    assert [s.title for s in env.store.get(main.id).subtasks] == ["Early"]
+
+
+def test_delete_forever_removes_task_and_its_sessions(env):
     main = flows.add_main(env.store, "Main", session_id="s-main")
-    result = flows.delete(env.store, main.id)
-    assert result.closed and result.message.startswith("Deleted")
+    flows.add_sub(env.store, main.id, "A", session_id="s-a")
+    flows.complete(env.store, main.id)
+    flows.delete_forever(env.store, main.id)
     assert env.store.get(main.id) is None
+    assert sorted(env.sessions.deleted) == ["s-a", "s-main"]
+    other = flows.add_main(env.store, "Open")
+    with pytest.raises(ValueError):
+        flows.delete_forever(env.store, other.id)
 
 
-def test_delete_refused_while_busy(env):
-    main = flows.add_main(env.store, "Main")
-    sub = flows.add_sub(env.store, main.id, "Part")
-    env.launcher.row_outcome = "busy"
-    assert not flows.delete(env.store, sub.id).closed
-    assert env.store.get(sub.id) is not None
+def test_trashed_tasks_session_can_be_claimed_by_a_new_task(env):
+    old = flows.add_main(env.store, "Old", session_id="s1")
+    flows.complete(env.store, old.id)
+    new = flows.add_main(env.store, "New", session_id="s1")
+    assert env.store.get(new.id).session_id == "s1"
+    assert env.store.get(old.id).session_id is None
 
 
 # ---------------------------------------------------------------- startup / lookup
@@ -417,9 +548,11 @@ def test_delete_refused_while_busy(env):
 def test_startup_imports_purges_and_syncs(env):
     env.import_json.report = "3 tasks"
     env.sessions.purged = ["x", "y"]
+    env.sessions.purged_tasks = ["t1"]
     messages = flows.startup(env.store)
     assert any("3 tasks" in m for m in messages)
     assert any("purged 2" in m for m in messages)
+    assert any("deleted 1 task" in m for m in messages)
     assert env.sync.calls[-1] == ("sync_all",)
 
 

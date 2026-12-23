@@ -98,31 +98,29 @@ def test_no_subtasks_means_empty_progress_and_lines():
     assert all(v == "" for v in tokens.values())
 
 
-def test_progress_and_subtask_lines():
-    tokens = sync.sidebar_tokens(_main(subs=[("first", True), ("second", False)]), {})
-    assert tokens["progress"] == "1/2"
-    assert tokens["s1"] == f"{sync.SUB_INDENT}first {sync.DONE_MARK}"
-    assert tokens["s2"] == f"{sync.SUB_INDENT}second"
+def test_progress_counts_open_subtasks_and_lines_show_dots():
+    tokens = sync.sidebar_tokens(_main(subs=[("first", False), ("second", False)]), {})
+    ind, idle = sync.SUB_INDENT, sync.IDLE_DOT
+    assert tokens["progress"] == "2 open"
+    assert tokens["s1"] == f"{ind}{idle} first"
+    assert tokens["s2"] == f"{ind}{idle} second"
     assert tokens["s3"] == ""
 
 
-def test_busy_subtask_shows_status_idle_does_not():
-    main = _main(subs=[("a", False), ("b", False), ("c", False)])
+def test_running_subtask_gets_live_dot_and_busy_status():
+    main = _main(subs=[("a", False), ("b", False), ("c", False), ("d", False)])
     status = {"todo-s0": "working", "todo-s1": "blocked", "todo-s2": "idle"}
     tokens = sync.sidebar_tokens(main, status)
-    assert tokens["s1"] == f"{sync.SUB_INDENT}a · working"
-    assert tokens["s2"] == f"{sync.SUB_INDENT}b · blocked"
-    assert tokens["s3"] == f"{sync.SUB_INDENT}c"
-
-
-def test_done_subtask_never_shows_status():
-    tokens = sync.sidebar_tokens(_main(subs=[("a", True)]), {"todo-s0": "working"})
-    assert tokens["s1"] == f"{sync.SUB_INDENT}a {sync.DONE_MARK}"
+    ind, live, idle = sync.SUB_INDENT, sync.LIVE_DOT, sync.IDLE_DOT
+    assert tokens["s1"] == f"{ind}{live} a · working"
+    assert tokens["s2"] == f"{ind}{live} b · blocked"
+    assert tokens["s3"] == f"{ind}{live} c"
+    assert tokens["s4"] == f"{ind}{idle} d"
 
 
 def test_main_task_status_goes_on_progress():
     assert sync.sidebar_tokens(_main(subs=[("a", False)]), {"todo-m1": "blocked"})["progress"] == (
-        "0/1 · blocked"
+        "1 open · blocked"
     )
     assert sync.sidebar_tokens(_main(), {"todo-m1": "working"})["progress"] == "working"
     assert sync.sidebar_tokens(_main(), {"todo-m1": "done"})["progress"] == ""
@@ -131,19 +129,19 @@ def test_main_task_status_goes_on_progress():
 def test_overflow_collapses_into_more_line():
     main = _main(subs=[(f"sub {i}", False) for i in range(20)])
     tokens = sync.sidebar_tokens(main, {})
-    assert tokens["s14"] == f"{sync.SUB_INDENT}sub 13"
+    assert tokens["s14"] == f"{sync.SUB_INDENT}{sync.IDLE_DOT} sub 13"
     assert tokens["s15"] == f"{sync.SUB_INDENT}+6 more"
-    assert tokens["progress"] == "0/20"
+    assert tokens["progress"] == "20 open"
 
 
 def test_exactly_fifteen_subtasks_all_shown():
     main = _main(subs=[(f"sub {i}", False) for i in range(15)])
-    assert sync.sidebar_tokens(main, {})["s15"] == f"{sync.SUB_INDENT}sub 14"
+    assert sync.sidebar_tokens(main, {})["s15"] == f"{sync.SUB_INDENT}{sync.IDLE_DOT} sub 14"
 
 
 def test_subtask_lines_have_no_checkboxes_and_a_non_whitespace_indent():
     """herdr strips leading whitespace, so the indent must not be whitespace."""
-    tokens = sync.sidebar_tokens(_main(subs=[("a", True), ("b", False)]), {})
+    tokens = sync.sidebar_tokens(_main(subs=[("a", False), ("b", False)]), {})
     for line in (tokens["s1"], tokens["s2"]):
         assert "[x]" not in line and "[ ]" not in line
         assert line.startswith(sync.SUB_INDENT) and line.strip() == line
@@ -193,8 +191,9 @@ def test_ensure_folder_rejects_missing_configured_folder(store, tmp_path):
 def test_sync_task_creates_workspace_in_folder_and_reports(store, todo_root, fake):
     f = fake()
     main = store.add_task("Write report")
-    sub = store.add_task("outline", parent_id=main.id)
-    store.set_done(sub.id, True)
+    store.add_task("outline", parent_id=main.id)
+    finished = store.add_task("draft", parent_id=main.id)
+    store.set_done(finished.id, True)  # in the trash: not shown
     main = store.get(main.id)
     ws = sync.sync_task(store, main)
     (create,) = f.ran("workspace", "create")
@@ -205,7 +204,7 @@ def test_sync_task_creates_workspace_in_folder_and_reports(store, todo_root, fak
     assert report[2] == ws
     assert report[report.index("--source") + 1] == "todo-tui"
     sets, clears = _tokens_of(report)
-    assert sets == {"progress": "1/1", "s1": f"{sync.SUB_INDENT}outline {sync.DONE_MARK}"}
+    assert sets == {"progress": "1 open", "s1": f"{sync.SUB_INDENT}{sync.IDLE_DOT} outline"}
     assert set(clears) == set(sync.SUB_TOKENS[1:])
 
 
@@ -302,7 +301,9 @@ def test_sidebar_config_is_valid_toml_with_sixteen_rows():
     assert rows[0][:2] == ["state_icon", "workspace"]
     assert rows[0][2]["token"] == "$progress"
     assert [r[0]["token"] for r in rows[1:]] == [f"${t}" for t in sync.SUB_TOKENS]
-    assert rows[1][0]["rules"][0] == {"contains": sync.DONE_MARK, "dim": True}
+    rules = rows[1][0]["rules"]
+    assert rules[0]["contains"] == "blocked" and rules[1]["contains"] == "working"
+    assert {"contains": sync.IDLE_DOT, "dim": True} in rules
 
 
 def test_install_sidebar_config_appends_then_is_idempotent(tmp_path):
@@ -342,10 +343,10 @@ def test_install_sidebar_config_refuses_foreign_spaces_table(tmp_path):
 
 
 def test_collapsed_main_hides_subtask_lines_and_marks_progress():
-    main = _main(subs=[("a", True), ("b", False)])
+    main = _main(subs=[("a", False), ("b", False)])
     main.collapsed = True
     tokens = sync.sidebar_tokens(main, {"todo-m1": "working"})
-    assert tokens["progress"] == f"{sync.COLLAPSED_MARK} 1/2 · working"
+    assert tokens["progress"] == f"{sync.COLLAPSED_MARK} 2 open · working"
     assert all(tokens[t] == "" for t in sync.SUB_TOKENS)
 
 

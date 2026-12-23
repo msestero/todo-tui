@@ -83,7 +83,7 @@ def test_import_maps_open_todos_and_drops_dates(env):
     assert (report.tasks, report.subtasks, report.trashed) == (2, 2, 2)
     tasks = store.list_tasks()
     assert [t.title for t in tasks] == ["Todo TUI", "Suite Unknown"]
-    main = tasks[0]
+    main = store.get(tasks[0].id, include_done_subtasks=True)  # done ones are in the trash
     assert (main.id, main.folders, main.session_id) == ("open1", ["/home/u/todo-tui"], "sess-main")
     assert [(s.id, s.title, s.done, s.session_id) for s in main.subtasks] == [
         ("s1", "Fix nav", True, "sess-s1"),

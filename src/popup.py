@@ -1,10 +1,11 @@
-"""The todo popups shown inside herdr (herdr plugin panes, placement "popup").
+"""The todo menu shown inside herdr (a herdr plugin pane, placement "popup").
 
-`MenuApp` is the task picker: every main task with its subtasks indented
-under it, the cursor starting on the current herdr workspace's task. `enter`
-closes the picker and opens the selected task's Claude session in its own
-popup (`todo session`); `e` opens the task's settings. With `start="add"` it
-opens straight into the add form and closes after saving.
+`MenuApp` shows every open todo as a card: a colored accent bar, the title,
+a line of its initial context, its open subtasks underneath with a status dot
+each, and the live state of each task's Claude. `enter` (or a click) closes
+the menu and switches to the task's tab, starting its Claude there. `space`
+marks a task done, which moves it to the Trash view (`tab`), where it can be
+restored for 30 days. `e` edits a task's settings.
 
 All behaviour lives in flows.py; this module only collects input and shows
 flows' messages as notifications.
@@ -14,27 +15,37 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
-from textual import on
+from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Input, Label, ListItem, ListView, TextArea
+from textual.widgets import Input, Label, TextArea
 
 import flows
 import launcher
 from db import Store
 from task import Task
 
-MENU_HINT = (
-    "[b]enter[/] open Claude  [b]e[/] settings  [b]space[/] done  [b]←/→[/] fold  "
-    "[b]a[/] new todo  [b]s[/] new subtask  [b]d[/] delete  [b]esc[/] close"
+TODOS_HINT = (
+    "[b]enter[/] open  [b]e[/] settings  [b]space[/] done  [b]a[/] new todo  "
+    "[b]s[/] new subtask  [b]←/→[/] fold  [b]tab[/] trash  [b]esc[/] close"
 )
+TRASH_HINT = "[b]r[/] restore  [b]x x[/] delete forever  [b]tab[/] todos  [b]esc[/] close"
+FORM_HINT = "[b]tab[/] next field  ·  [b]ctrl+s[/] save  ·  [b]esc[/] cancel"
 EXPANDED_MARK = "▾"
 COLLAPSED_MARK = "▸"
-FORM_HINT = "[b]tab[/] next field  ·  [b]ctrl+s[/] save  ·  [b]esc[/] cancel"
+LIVE_DOT = "●"
+IDLE_DOT = "○"
+RETENTION_DAYS = 30
+
+# Accent colors for the cards' left bars, cycled per todo.
+ACCENTS = ("#61afef", "#c678dd", "#98c379", "#e5c07b", "#56b6c2", "#e06c75")
+
+STATUS_WORDS = {"working": "working", "blocked": "needs you", "idle": "ready", "done": "ready"}
 
 
 @dataclass
@@ -135,85 +146,138 @@ class TaskForm(ModalScreen["TaskFormResult | None"]):
         self.dismiss(None)
 
 
-class TaskRow(ListItem):
-    """One picker row: title on the left (subtasks indented), status right."""
+def agent_statuses() -> dict[str, str]:
+    """herdr agent name -> status, or {} when herdr can't be asked."""
+    try:
+        return {
+            a["name"]: a.get("agent_status", "") for a in launcher.list_agents() if a.get("name")
+        }
+    except (launcher.HerdrError, OSError):
+        return {}
 
-    def __init__(self, task: Task) -> None:
-        classes = ["main" if task.is_main else "sub"]
-        if task.done:
-            classes.append("done")
-        super().__init__(classes=" ".join(classes))
+
+def status_text(status: str | None) -> str:
+    """Words for a task's Claude state: "" when it isn't running."""
+    if not status:
+        return ""
+    return f"{LIVE_DOT} {STATUS_WORDS.get(status, status)}"
+
+
+def main_meta(task: Task, status: str | None) -> str:
+    parts = []
+    if task.subtasks:
+        parts.append(f"{len(task.subtasks)} open")
+    words = status_text(status)
+    if words:
+        parts.append(words)
+    return "  ·  ".join(parts)
+
+
+def ago(iso: str | None, now: datetime | None = None) -> str:
+    """'today', '1 day ago', '3 days ago'."""
+    if not iso:
+        return ""
+    then = datetime.fromisoformat(iso)
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    days = ((now or datetime.now(UTC)) - then).days
+    if days <= 0:
+        return "today"
+    return "1 day ago" if days == 1 else f"{days} days ago"
+
+
+def days_left(iso: str | None, now: datetime | None = None) -> int:
+    if not iso:
+        return RETENTION_DAYS
+    then = datetime.fromisoformat(iso)
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    return max(0, RETENTION_DAYS - ((now or datetime.now(UTC)) - then).days)
+
+
+class TaskRow(Horizontal, can_focus=True):
+    """A selectable line: a todo's header or one of its subtasks, or a trash
+    entry. Clicking it opens (or, in the trash, selects) the task."""
+
+    # On the row, so the scrolling container doesn't take the arrow keys.
+    BINDINGS = [
+        Binding("up", "app.move(-1)", show=False),
+        Binding("down", "app.move(1)", show=False),
+        Binding("k", "app.move(-1)", show=False),
+        Binding("j", "app.move(1)", show=False),
+    ]
+
+    def __init__(
+        self,
+        task: Task,
+        title: str,
+        meta: str = "",
+        *,
+        classes: str = "",
+        meta_class: str = "",
+        title_class: str = "",
+    ) -> None:
+        super().__init__(classes=f"row {classes}".strip())
         self.task_id = task.id
-        self._title = row_title(task)
-        self._meta = row_meta(task)
+        self._title = title
+        self._meta = meta
+        self._meta_class = meta_class
+        self._title_class = title_class
 
     def compose(self) -> ComposeResult:
-        with Horizontal(classes="row"):
-            yield Label(self._title, classes="title", markup=False)
-            yield Label(self._meta, classes="meta", markup=False)
+        yield Label(self._title, classes=f"title {self._title_class}".strip(), markup=False)
+        yield Label(self._meta, classes=f"meta {self._meta_class}".strip(), markup=False)
 
-
-def row_title(task: Task) -> str:
-    """Picker title: main tasks with subtasks get a fold marker."""
-    if task.is_main and task.subtasks:
-        return f"{COLLAPSED_MARK if task.collapsed else EXPANDED_MARK} {task.title}"
-    if task.is_main:
-        return f"  {task.title}"
-    return task.title
-
-
-def row_meta(task: Task) -> str:
-    """The right-hand status of a picker row."""
-    if task.done:
-        return "done"
-    parts = []
-    if task.is_main:
-        done, total = task.progress()
-        if total:
-            parts.append(f"{done}/{total}")
-    if task.session_id:
-        parts.append("resume")
-    return "  ".join(parts)
-
-
-def flatten(mains: list[Task]) -> list[Task]:
-    """Picker order: each main task followed by its subtasks, unless the main
-    task is collapsed."""
-    rows: list[Task] = []
-    for main in mains:
-        rows.append(main)
-        if not main.collapsed:
-            rows.extend(main.subtasks)
-    return rows
+    def on_click(self, event: events.Click) -> None:
+        self.focus()
+        app = self.app
+        if isinstance(app, MenuApp) and app.view == "todos":
+            app.action_open()
 
 
 class MenuApp(App[None]):
-    """The task picker: all todos and subtasks."""
+    """All open todos as cards, plus the Trash view."""
 
     CSS = """
-    Screen { padding: 0 1; }
-    #heading { color: $accent; text-style: bold; height: 1; }
-    #tasks { height: 1fr; border: round $primary; }
-    #tasks > ListItem { height: 1; }
-    .row { height: 1; }
+    Screen { padding: 0 1; background: $background; }
+    #tabs { height: 1; margin-bottom: 1; }
+    #tabs Label { padding: 0 2; color: $text-muted; }
+    #tabs Label.active { background: $accent; color: $text; text-style: bold; }
+    #body { height: 1fr; scrollbar-size-vertical: 1; }
+    .card { height: auto; margin: 0 0 1 0; padding: 0 1;
+            background: $boost; border-left: thick $accent; }
+    .row { height: 1; padding: 0 1; }
     .row .title { width: 1fr; }
     .row .meta { width: auto; color: $text-muted; padding-left: 2; }
-    .main .title { text-style: bold; }
-    .sub .title { padding-left: 3; }
-    .done .title { color: $text-muted; text-style: strike; }
-    #hint { color: $text-muted; height: auto; }
+    .row:focus { background: $accent 35%; }
+    .row:focus .title { text-style: bold; }
+    .main-row .title { text-style: bold; color: $text; }
+    .sub-row { padding-left: 3; }
+    .context { height: auto; max-height: 2; padding: 0 1; color: $text-muted;
+               text-style: italic; }
+    .meta.working { color: #e5c07b; }
+    .meta.blocked { color: #e06c75; text-style: bold; }
+    .meta.live { color: #61afef; }
+    .sub-row .title.idle { color: $text-muted; }
+    .empty { color: $text-muted; padding: 1 2; }
+    #hint { color: $text-muted; height: auto; padding-top: 1; }
     """
 
     BINDINGS = [
-        Binding("c", "open", "Open Claude"),
+        Binding("enter", "open", "Open"),
+        Binding("c", "open", "Open"),
         Binding("e", "edit", "Settings"),
         Binding("space", "toggle", "Done"),
         Binding("a", "add_main", "New todo"),
         Binding("s", "add_sub", "New subtask"),
-        Binding("d", "delete", "Delete"),
+        Binding("d", "toggle", "Done"),
         Binding("left", "fold(True)", "Collapse"),
         Binding("right", "fold(False)", "Expand"),
         Binding("z", "fold_toggle", "Fold"),
+        Binding("tab", "switch_view", "Trash", priority=True),
+        Binding("t", "switch_view", "Trash"),
+        Binding("r", "restore", "Restore"),
+        Binding("x", "delete_forever", "Delete forever"),
         Binding("escape", "close", "Close"),
         Binding("q", "close", "Close"),
     ]
@@ -223,47 +287,150 @@ class MenuApp(App[None]):
         self.store = store
         self.main_id = main_id
         self.start = start
+        self.view = "todos"
         self.rows: list[Task] = []
-        self.opened: str | None = None  # task id whose session popup was requested
+        self.opened: str | None = None  # task id whose session was requested
+        self._armed_delete: str | None = None
 
     # ------------------------------------------------------------------ layout
 
     def compose(self) -> ComposeResult:
-        yield Label("Todos", id="heading")
-        yield ListView(id="tasks")
-        yield Label(MENU_HINT, id="hint")
+        with Horizontal(id="tabs"):
+            yield Label("Todos", id="tab-todos", classes="active")
+            yield Label("Trash", id="tab-trash")
+        body = VerticalScroll(id="body")
+        body.can_focus = False  # the rows take focus, not the scroll area
+        yield body
+        yield Label(TODOS_HINT, id="hint")
 
     def on_mount(self) -> None:
         self.refresh_rows(select_id=self.main_id)
-        self.query_one("#tasks", ListView).focus()
         if self.start == "add":
             self.action_add_main(exit_after=True)
 
-    def refresh_rows(self, select_id: str | None = None) -> None:
-        list_view = self.query_one("#tasks", ListView)
-        if select_id is None:
-            current = self.selected()
-            select_id = current.id if current else None
-        old_index = list_view.index or 0
-        self.rows = flatten(self.store.list_tasks())
-        list_view.clear()
-        list_view.extend(TaskRow(task) for task in self.rows)
-        if not self.rows:
+    def refresh_rows(self, select_id: str | None = None, *, keep_position: bool = True) -> None:
+        """Rebuild the cards. The cursor goes to `select_id`, else stays on the
+        selected task, else at the same position (or the top, without
+        keep_position, as when switching views)."""
+        old_index = 0
+        if keep_position:
+            if select_id is None:
+                current = self.selected()
+                select_id = current.id if current else None
+            old_index = self._index()
+        body = self.query_one("#body", VerticalScroll)
+        body.remove_children()
+        cards = self._todo_cards() if self.view == "todos" else self._trash_cards()
+        if not cards:
+            text = (
+                "No todos. Press a to add one."
+                if self.view == "todos"
+                else "The trash is empty. Done tasks stay here for 30 days."
+            )
+            body.mount(Label(text, classes="empty"))
+        else:
+            body.mount_all(cards)
+        self._update_chrome()
+        self.call_after_refresh(self._restore_focus, select_id, old_index)
+
+    def _todo_cards(self) -> list[Vertical]:
+        statuses = agent_statuses()
+        cards: list[Vertical] = []
+        self.rows = []
+        for i, main in enumerate(self.store.list_tasks()):
+            status = statuses.get(flows.agent_name(main))
+            mark = (COLLAPSED_MARK if main.collapsed else EXPANDED_MARK) if main.subtasks else " "
+            header = TaskRow(
+                main, f"{mark} {main.title}", main_meta(main, status),
+                classes="main-row", meta_class=_status_class(status),
+            )  # fmt: skip
+            children: list[Any] = [header]
+            self.rows.append(main)
+            context = main.initial_context.strip().splitlines()
+            if context:
+                children.append(Label(context[0], classes="context", markup=False))
+            if not main.collapsed:
+                for sub in main.subtasks:
+                    sub_status = statuses.get(flows.agent_name(sub))
+                    dot = LIVE_DOT if sub_status else IDLE_DOT
+                    children.append(
+                        TaskRow(
+                            sub,
+                            f"{dot} {sub.title}",
+                            STATUS_WORDS.get(sub_status or "", ""),
+                            classes="sub-row",
+                            meta_class=_status_class(sub_status),
+                            title_class="" if sub_status else "idle",
+                        )  # fmt: skip
+                    )
+                    self.rows.append(sub)
+            card = Vertical(*children, classes="card")
+            card.styles.border_left = ("thick", ACCENTS[i % len(ACCENTS)])
+            cards.append(card)
+        return cards
+
+    def _trash_cards(self) -> list[Vertical]:
+        cards: list[Vertical] = []
+        self.rows = []
+        for task, parent in self.store.list_done():
+            if task.is_main:
+                kind = "todo"
+                if task.subtasks:
+                    n = len(task.subtasks)
+                    kind += f" + {n} subtask" + ("s" if n != 1 else "")
+            else:
+                kind = f"subtask of {parent.title}" if parent else "subtask"
+            left = days_left(task.done_at)
+            meta = f"done {ago(task.done_at)}  ·  {left}d left"
+            header = TaskRow(task, task.title, meta, classes="main-row trash-row")
+            card = Vertical(header, Label(kind, classes="context", markup=False), classes="card")
+            card.styles.border_left = ("thick", "#5c6370")
+            cards.append(card)
+            self.rows.append(task)
+        return cards
+
+    def _update_chrome(self) -> None:
+        self.query_one("#tab-todos").set_class(self.view == "todos", "active")
+        self.query_one("#tab-trash").set_class(self.view == "trash", "active")
+        self.query_one("#hint", Label).update(TODOS_HINT if self.view == "todos" else TRASH_HINT)
+
+    def _row_widgets(self) -> list[TaskRow]:
+        return list(self.query(TaskRow))
+
+    def _index(self) -> int:
+        rows = self._row_widgets()
+        focused = self.focused
+        return rows.index(focused) if focused in rows else 0
+
+    def _restore_focus(self, select_id: str | None, old_index: int) -> None:
+        rows = self._row_widgets()
+        if not rows:
             return
-        ids = [t.id for t in self.rows]
-        list_view.index = ids.index(select_id) if select_id in ids else min(old_index, len(ids) - 1)
+        target = next((r for r in rows if r.task_id == select_id), None)
+        if target is None:
+            target = rows[min(old_index, len(rows) - 1)]
+        target.focus()
 
     def selected(self) -> Task | None:
-        index = self.query_one("#tasks", ListView).index
-        if index is None or not (0 <= index < len(self.rows)):
-            return None
-        return self.rows[index]
+        focused = self.focused
+        if isinstance(focused, TaskRow):
+            return self.store.get(focused.task_id)
+        return None
 
     def selected_main(self) -> Task | None:
         task = self.selected()
         if task is None or task.is_main:
             return task
-        return next((t for t in self.rows if t.id == task.parent_id), None)
+        return self.store.get(task.parent_id or "")
+
+    def action_move(self, delta: int) -> None:
+        rows = self._row_widgets()
+        if not rows:
+            return
+        index = self._index() if self.focused in rows else -1
+        target = rows[max(0, min(len(rows) - 1, index + delta))]
+        target.focus()
+        target.scroll_visible()
 
     # ------------------------------------------------------------------ running flows
 
@@ -279,7 +446,7 @@ class MenuApp(App[None]):
             self.notify(str(e).strip("'\""), severity="error")
             return None
 
-    # ------------------------------------------------------------------ actions
+    # ------------------------------------------------------------------ todo actions
 
     def action_add_main(self, exit_after: bool = False) -> None:
         def saved(result: TaskFormResult | None) -> None:
@@ -294,13 +461,15 @@ class MenuApp(App[None]):
                 )
                 if task:
                     self.notify(f"Added: {result.title}")
-                self.refresh_rows(select_id=getattr(task, "id", None))
+                self._show("todos", getattr(task, "id", None))
             if exit_after:
                 self.exit()
 
         self.push_screen(TaskForm("New todo"), saved)
 
     def action_add_sub(self) -> None:
+        if self.view != "todos":
+            return
         main = self.selected_main()
         if main is None:
             self.notify("Pick a todo first.", severity="warning")
@@ -309,6 +478,8 @@ class MenuApp(App[None]):
         def saved(result: TaskFormResult | None) -> None:
             if result is None:
                 return
+            if main.collapsed:
+                self.run_flow(flows.set_collapsed, self.store, main.id, False)
             task = self.run_flow(
                 flows.add_sub,
                 self.store,
@@ -325,7 +496,7 @@ class MenuApp(App[None]):
 
     def action_edit(self) -> None:
         task = self.selected()
-        if task is None:
+        if task is None or self.view != "todos":
             return
         initial = TaskFormResult(
             title=task.title,
@@ -355,31 +526,22 @@ class MenuApp(App[None]):
         self.push_screen(TaskForm(heading, initial=initial, show_folder=task.is_main), saved)
 
     def action_toggle(self) -> None:
+        """Mark the selected task done: it moves to the trash."""
         task = self.selected()
-        if task is None:
-            return
-        if not task.is_main and task.done:
-            if self.run_flow(flows.uncomplete, self.store, task.id):
-                self.notify(f"Reopened: {task.title}")
-            self.refresh_rows(select_id=task.id)
+        if task is None or self.view != "todos":
             return
         result = self.run_flow(flows.complete, self.store, task.id)
+        closed = isinstance(result, flows.CompleteResult) and result.closed
         if isinstance(result, flows.CompleteResult):
-            self.notify(result.message, severity="information" if result.closed else "warning")
-        self.refresh_rows(select_id=task.id)
-
-    def action_delete(self) -> None:
-        task = self.selected()
-        if task is None:
-            return
-        result = self.run_flow(flows.delete, self.store, task.id)
-        if isinstance(result, flows.CompleteResult):
-            self.notify(result.message, severity="information" if result.closed else "warning")
-        self.refresh_rows()
+            self.notify(result.message, severity="information" if closed else "warning")
+        # Done: the cursor stays at the same position, on the next task.
+        self.refresh_rows(select_id=None if closed else task.id)
 
     def action_fold(self, collapsed: bool) -> None:
         """Collapse or expand the selected todo (on a subtask: its parent). The
         cursor lands on the todo, since its subtasks may disappear."""
+        if self.view != "todos":
+            return
         main = self.selected_main()
         if main is None:
             return
@@ -393,22 +555,63 @@ class MenuApp(App[None]):
             self.action_fold(not main.collapsed)
 
     def action_open(self) -> None:
-        """Close the picker and open the task's Claude session in its own popup
-        (herdr shows one popup at a time)."""
+        """Close the menu and switch to the task's tab, starting its Claude."""
         task = self.selected()
-        if task is None:
+        if task is None or self.view != "todos":
             return
         try:
-            launcher.open_session_popup(task.id)
+            launcher.open_detached(task.id)
         except (ValueError, OSError) as e:
             self.notify(str(e), severity="error")
             return
         self.opened = task.id
         self.exit()
 
-    @on(ListView.Selected, "#tasks")
-    def _on_selected(self) -> None:
-        self.action_open()
+    # ------------------------------------------------------------------ trash actions
+
+    def _show(self, view: str, select_id: str | None = None) -> None:
+        self.view = view
+        self._armed_delete = None
+        self.refresh_rows(select_id=select_id, keep_position=False)
+
+    def action_switch_view(self) -> None:
+        # `tab` has to be a priority binding (herdr's screen would otherwise
+        # use it to move focus), so in the form it moves between fields.
+        if isinstance(self.screen, TaskForm):
+            self.screen.action_focus_field(1)
+            return
+        if isinstance(self.screen, ModalScreen):
+            return
+        self._show("trash" if self.view == "todos" else "todos")
+
+    def action_restore(self) -> None:
+        task = self.selected()
+        if task is None or self.view != "trash":
+            return
+        if self.run_flow(flows.restore, self.store, task.id):
+            self.notify(f"Restored: {task.title}")
+        self.refresh_rows()
+
+    def action_delete_forever(self) -> None:
+        task = self.selected()
+        if task is None or self.view != "trash":
+            return
+        if self._armed_delete != task.id:
+            self._armed_delete = task.id
+            self.notify(f"Press x again to delete '{task.title}' forever.", severity="warning")
+            return
+        self._armed_delete = None
+        if self.run_flow(flows.delete_forever, self.store, task.id) is not None:
+            self.notify(f"Deleted forever: {task.title}")
+        self.refresh_rows()
 
     def action_close(self) -> None:
         self.exit()
+
+
+def _status_class(status: str | None) -> str:
+    if status == "working":
+        return "working"
+    if status == "blocked":
+        return "blocked"
+    return "live" if status else ""

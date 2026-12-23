@@ -2,9 +2,8 @@
 
     todo [menu]   the todo popup for the current herdr workspace
     todo add      the add-todo form, closing after save
-    todo session [TASK_ID]
-                  run a task's Claude session (in the session popup; the task
-                  id comes from the argument or TODO_TUI_TASK)
+    todo open ID  switch to a task's tab and start its Claude (used by the menu)
+    todo focus    herdr's tab.focused hook: start the focused task's Claude
     todo startup  herdr startup: import old data, purge expired trash, sync
     todo sync     push the list into herdr's sidebar
     todo event    same as sync; run on herdr events (agent status changes)
@@ -16,7 +15,6 @@ plugin and key-binding commands.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import sys
@@ -26,7 +24,7 @@ import flows
 import launcher
 from db import Store
 
-USAGE = "usage: todo [menu|add|startup|sync|event|session [TASK_ID]]"
+USAGE = "usage: todo [menu|add|startup|sync|event|focus|open ID]"
 WORKSPACE_ID_VARS = ("TODO_TUI_WORKSPACE", "HERDR_ACTIVE_WORKSPACE_ID", "HERDR_WORKSPACE_ID")
 
 
@@ -60,36 +58,53 @@ def _plugin_context(env: Mapping[str, str]) -> dict:
     return context if isinstance(context, dict) else {}
 
 
-def run_session(store: Store, task_id: str, *, execvp=os.execvp, chdir=os.chdir) -> int:
-    """Replace this process with the task's Claude session. Runs inside the
-    session popup, so on failure it shows the error and waits for a key
-    instead of letting the popup vanish."""
+def run_focus(store: Store, env: Mapping[str, str] | None = None) -> int:
+    """herdr's tab.focused hook: start the focused tab's Claude if it's a task."""
+    env = os.environ if env is None else env
     try:
-        launch = flows.prepare_session(store, task_id)
-    except Exception as e:  # noqa: BLE001 - last stop before the popup closes
-        print(f"todo: could not open the session: {e}", file=sys.stderr)
-        _wait_for_key()
+        data = json.loads(env.get("HERDR_PLUGIN_EVENT_JSON") or "{}").get("data") or {}
+    except ValueError:
+        data = {}
+    workspace_id, tab_id = data.get("workspace_id"), data.get("tab_id")
+    if not workspace_id or not tab_id:
+        return 0
+    try:
+        outcome = flows.on_tab_focused(store, str(workspace_id), str(tab_id))
+    except (launcher.HerdrError, ValueError, KeyError, OSError) as e:
+        print(f"todo: focus: {e}", file=sys.stderr)
         return 1
-    store.close()
-    chdir(launch.cwd)
-    execvp(launch.argv[0], launch.argv)
-    return 0  # only reached when execvp is replaced in tests
+    if outcome:
+        print(outcome)
+    return 0
 
 
-def _wait_for_key() -> None:
-    if sys.stdin.isatty():
-        with contextlib.suppress(EOFError):
-            input("Press enter to close.")
+def run_open(store: Store, task_id: str) -> int:
+    """Open a task's session (run detached by the picker after it closes)."""
+    try:
+        print(flows.open_session(store, task_id))
+    except (launcher.HerdrError, ValueError, KeyError, OSError) as e:
+        print(f"todo: open: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv: list[str]) -> int:
     command = argv[1] if len(argv) > 1 else "menu"
-    if command == "session":
-        task_id = argv[2] if len(argv) > 2 else os.environ.get("TODO_TUI_TASK", "")
-        if not task_id or len(argv) > 3:
+    if command == "open":
+        if len(argv) != 3:
             print(USAGE, file=sys.stderr)
             return 2
-        return run_session(Store(), task_id)
+        store = Store()
+        try:
+            return run_open(store, argv[2])
+        finally:
+            store.close()
+    if command == "focus":
+        store = Store()
+        try:
+            return run_focus(store)
+        finally:
+            store.close()
     if command not in ("menu", "add", "startup", "sync", "event") or len(argv) > 2:
         print(USAGE, file=sys.stderr)
         return 2

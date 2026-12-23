@@ -27,13 +27,14 @@ def test_manifest_identity():
 def test_startup_and_events_run_todo_cli():
     assert [s["command"] for s in MANIFEST["startup"]] == [["./todo", "startup"]]
     assert MANIFEST["events"] == [
-        {"on": "pane.agent_status_changed", "command": ["./todo", "event"]}
+        {"on": "pane.agent_status_changed", "command": ["./todo", "event"]},
+        {"on": "tab.focused", "command": ["./todo", "focus"]},
     ]
 
 
 def test_popup_panes_run_menu_and_add():
     panes = {p["id"]: p for p in MANIFEST["panes"]}
-    assert set(panes) == {"menu", "add", "session"}
+    assert set(panes) == {"menu", "add"}
     for entry, pane in panes.items():
         assert pane["placement"] == "popup"
         assert pane["command"][-1].endswith(f'/todo" {entry}')
@@ -161,59 +162,47 @@ def test_cli_defaults_to_menu(db, monkeypatch):
     assert starts == ["menu"]
 
 
-def test_manifest_has_session_popup_pane():
-    import tomllib
-    from pathlib import Path
-
-    manifest = tomllib.loads(
-        (Path(__file__).resolve().parent.parent / "herdr-plugin.toml").read_text()
-    )
-    pane = next(p for p in manifest["panes"] if p["id"] == "session")
-    assert pane["placement"] == "popup"
-    assert pane["command"][-1].endswith('todo" session')
-
-
-def test_session_command_execs_claude_in_task_folder(monkeypatch, tmp_path):
+def test_focus_hook_passes_event_ids_to_flows(monkeypatch, capsys):
     import flows
-    import todo
 
+    seen = []
     monkeypatch.setattr(
-        flows,
-        "prepare_session",
-        lambda store, task_id: flows.SessionLaunch(str(tmp_path), ["claude", "--resume", "s1"]),
+        flows, "on_tab_focused", lambda store, ws, tab: seen.append((ws, tab)) or "ready"
     )
-    seen = {}
-
-    class FakeStore:
-        def close(self):
-            seen["closed"] = True
-
-    code = todo.run_session(
-        FakeStore(),
-        "t1",
-        execvp=lambda f, argv: seen.update(exec=argv),
-        chdir=lambda d: seen.update(cwd=d),
-    )
-    assert code == 0
-    assert seen == {"closed": True, "cwd": str(tmp_path), "exec": ["claude", "--resume", "s1"]}
+    event = {"event": "tab_focused", "data": {"workspace_id": "w3", "tab_id": "w3:t2"}}
+    assert todo.run_focus(object(), {"HERDR_PLUGIN_EVENT_JSON": json.dumps(event)}) == 0
+    assert seen == [("w3", "w3:t2")]
+    assert capsys.readouterr().out.strip() == "ready"
 
 
-def test_session_command_reports_errors_without_exec(monkeypatch, capsys):
+def test_focus_hook_ignores_missing_or_bad_event(monkeypatch):
     import flows
-    import todo
 
-    def boom(store, task_id):
-        raise ValueError("no such task")
-
-    monkeypatch.setattr(flows, "prepare_session", boom)
-    execs = []
-    assert todo.run_session(object(), "t1", execvp=lambda *a: execs.append(a)) == 1
-    assert execs == []
-    assert "no such task" in capsys.readouterr().err
+    monkeypatch.setattr(flows, "on_tab_focused", lambda *a: pytest.fail("should not run"))
+    assert todo.run_focus(object(), {}) == 0
+    assert todo.run_focus(object(), {"HERDR_PLUGIN_EVENT_JSON": "not json"}) == 0
 
 
-def test_session_command_needs_a_task_id(monkeypatch, capsys):
-    import todo
+def test_focus_hook_reports_herdr_errors(monkeypatch, capsys):
+    import flows
+    import launcher
 
-    monkeypatch.delenv("TODO_TUI_TASK", raising=False)
-    assert todo.main(["todo", "session"]) == 2
+    def boom(*a):
+        raise launcher.HerdrError("socket gone")
+
+    monkeypatch.setattr(flows, "on_tab_focused", boom)
+    event = {"data": {"workspace_id": "w3", "tab_id": "w3:t2"}}
+    assert todo.run_focus(object(), {"HERDR_PLUGIN_EVENT_JSON": json.dumps(event)}) == 1
+    assert "socket gone" in capsys.readouterr().err
+
+
+def test_open_command_opens_session(monkeypatch, capsys):
+    import flows
+
+    monkeypatch.setattr(flows, "open_session", lambda store, task_id: f"ready {task_id}")
+    assert todo.run_open(object(), "t1") == 0
+    assert capsys.readouterr().out.strip() == "ready t1"
+
+
+def test_open_command_needs_a_task_id():
+    assert todo.main(["todo", "open"]) == 2

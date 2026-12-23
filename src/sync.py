@@ -5,11 +5,11 @@ sidebar is the todo list. Subtasks have no workspace of their own; they show as
 extra lines under their parent's entry, drawn from `$name` metadata tokens the
 plugin reports on the workspace:
 
-    $progress   "2/5" (done/all subtasks), plus the main task's own agent
+    $progress   "3 open" (open subtasks; done ones are in the trash), plus the main task's own agent
                 status when it is working or blocked ("2/5 · working"). With no
                 subtasks it is just the status, or empty.
-    $s1..$s15   one line per subtask: the title, indented, with a trailing
-                DONE_MARK when done (dimmed by the sidebar rules), plus
+    $s1..$s15   one line per open subtask: indented, LIVE_DOT when its
+                Claude is running or IDLE_DOT (dimmed) when not, the title, plus
                 " · working" / " · blocked" while that subtask's agent is busy.
                 With more than 15 subtasks, $s15 becomes "+N more".
 
@@ -55,6 +55,7 @@ CONFIG_END = "# <<< todo-tui sidebar <<<"
 # Colors for the sidebar rules (strict #RRGGBB, as herdr requires).
 BLOCKED_FG = "#e06c75"
 WORKING_FG = "#e5c07b"
+LIVE_FG = "#61afef"
 
 
 class SyncError(RuntimeError):
@@ -102,7 +103,8 @@ def _busy(status: str | None) -> str | None:
 
 # Subtask lines: indent herdr won't strip, and the done marker the rules dim.
 SUB_INDENT = "\u2800\u2800"
-DONE_MARK = "\u2713"
+LIVE_DOT = "\u25cf"  # the subtask's Claude is running
+IDLE_DOT = "\u25cb"  # not started yet
 COLLAPSED_MARK = "\u25b8"  # shown before the progress of a collapsed main task
 
 
@@ -112,8 +114,8 @@ def sidebar_tokens(main: Task, agent_status: dict[str, str]) -> dict[str, str]:
 
     `agent_status` maps herdr agent names (`todo-<task id>`) to their status.
     """
-    done, total = main.progress()
-    parts = [f"{done}/{total}"] if total else []
+    total = len(main.subtasks)  # open subtasks only: done ones are in the trash
+    parts = [f"{total} open"] if total else []
     main_busy = _busy(agent_status.get(agent_name(main)))
     if main_busy:
         parts.append(main_busy)
@@ -127,8 +129,10 @@ def sidebar_tokens(main: Task, agent_status: dict[str, str]) -> dict[str, str]:
     for i, token in enumerate(SUB_TOKENS):
         if i < len(shown):
             sub = shown[i]
-            line = f"{SUB_INDENT}{sub.title}" + (f" {DONE_MARK}" if sub.done else "")
-            sub_busy = None if sub.done else _busy(agent_status.get(agent_name(sub)))
+            status = agent_status.get(agent_name(sub))
+            dot = LIVE_DOT if status else IDLE_DOT
+            line = f"{SUB_INDENT}{dot} {sub.title}"
+            sub_busy = _busy(status)
             if sub_busy:
                 line += f" · {sub_busy}"
             tokens[token] = _clip(line)
@@ -235,9 +239,10 @@ def rename_task_workspace(old_title: str, new_title: str) -> bool:
 
 def _sub_row(token: str) -> str:
     rules = (
-        f'{{ contains = "{DONE_MARK}", dim = true }}, '
         f'{{ contains = "blocked", fg = "{BLOCKED_FG}", bold = true }}, '
-        f'{{ contains = "working", fg = "{WORKING_FG}" }}'
+        f'{{ contains = "working", fg = "{WORKING_FG}" }}, '
+        f'{{ contains = "{LIVE_DOT}", fg = "{LIVE_FG}" }}, '
+        f'{{ contains = "{IDLE_DOT}", dim = true }}'
     )
     return f'  [{{ token = "${token}", rules = [{rules}] }}],'
 

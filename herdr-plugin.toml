@@ -1,6 +1,6 @@
 id = "todo-tui"
 name = "Todo TUI"
-version = "0.4.0"
+version = "0.5.0"
 min_herdr_version = "0.9.5"
 description = "herdr's sidebar as a todo list: one workspace and Claude session per task"
 platforms = ["linux"]
@@ -15,6 +15,12 @@ command = ["./todo", "startup"]
 on = "pane.agent_status_changed"
 command = ["./todo", "event"]
 
+# Clicking a todo in the sidebar (or a subtask's tab) focuses a tab: start
+# that task's Claude there if it isn't running.
+[[events]]
+on = "tab.focused"
+command = ["./todo", "focus"]
+
 # The todo popup for the current workspace.
 [[panes]]
 id = "menu"
@@ -23,15 +29,6 @@ placement = "popup"
 width = "70%"
 height = "70%"
 command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/todo\" menu"]
-
-# A task's Claude session, opened from the todo menu (TODO_TUI_TASK picks the task).
-[[panes]]
-id = "session"
-title = "Claude"
-placement = "popup"
-width = "92%"
-height = "90%"
-command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/todo\" session"]
 
 # The add-todo form on its own.
 [[panes]]

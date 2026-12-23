@@ -44,31 +44,33 @@ and run `herdr server reload-config`.
 
 ## Use
 
-- `prefix+t` opens the task picker: every todo with its subtasks indented under it, the cursor on the todo of the workspace you're in.
+- **Click a todo in herdr's sidebar** to open its workspace. The todo's Claude starts in the first tab, and every open subtask has its own tab next to it. Click a subtask's tab to start its Claude there.
+- `prefix+t` opens the todo menu: each todo is a card with its initial context and open subtasks, plus a Trash view.
 - `prefix+a` adds a todo.
 
-In the popup:
+In the menu:
 
 | Key | Action |
 |---|---|
-| `enter` / `c` | Open the selected task's Claude session in a popup |
+| `enter` / click | Switch to the task's tab and start its Claude |
 | `e` | Edit the selected task's settings |
-| `←` / `→` / `z` | Collapse / expand / toggle the selected todo's subtasks (also folds them in herdr's sidebar) |
-| `a` | Add a main todo |
-| `s` | Add a subtask to the selected todo |
-| `space` | Check off (or un-check a subtask) |
-| `d` | Delete the selected task |
+| `space` / `d` | Done: the task leaves the list and goes to the trash |
+| `a` / `s` | Add a todo / a subtask to the selected todo |
+| `←` / `→` / `z` | Collapse / expand / toggle a todo's subtasks (also in herdr's sidebar) |
+| `tab` | Switch between Todos and Trash |
+| `r` | (Trash) Restore the selected task |
+| `x` `x` | (Trash) Delete the selected task forever |
 | `esc` / `q` | Close |
 
 A todo has a **title** (the goal every session on it works toward), an **initial context**, a **folder** (main todos; defaults to `~/TodoList/<title>`), and an optional **session id**.
 
 ## How sessions work
 
-- Opening a task runs its Claude session in a popup over the current workspace, started in the todo's folder. It resumes the task's session if it has one; close the popup with Claude's own exit (`/exit` or ctrl+d twice).
-- Every session is told the main todo's title as its goal, the initial context, the subtask it's working on, and the subtask checklist.
+- A todo is a herdr workspace. Its own session runs in the tab named after it; each open subtask's session runs in a tab named after the subtask, with a shell per folder on the right. Tabs are created when you visit the workspace, and a task's Claude starts when its tab is focused (herdr's `tab.focused` hook runs `todo focus`).
+- Every session is told the main todo's title as its goal, the initial context, the subtask it's working on, and the open subtasks.
 - All sessions on a todo share `AGENTS.md` in the todo's folder: they read it to see what the others did and record their own progress there.
-- Checking off a subtask closes its tab and moves its session to the trash. Finishing the last subtask, or checking off the main todo, closes the workspace, trashes every session and removes the todo. Nothing closes while a Claude there is working or waiting on a question.
-- The trash keeps sessions for 30 days, then deletes them for good (checked when herdr starts). Putting a trashed session id on a new todo or subtask brings it back, and it resumes in the new workspace.
+- Marking a subtask done closes its tab, moves its session to the session trash, and moves the subtask to the Trash view. Marking a todo done closes its workspace and does the same for it and its open subtasks. Nothing closes while a Claude there is working or waiting on a question.
+- Trashed tasks and sessions are kept for 30 days, then deleted for good (checked when herdr starts). Restoring a todo brings back the subtasks that were finished with it; restoring a subtask whose todo is in the trash brings the todo back too. Putting a trashed session id on a new task also brings that session back.
 
 ## Data
 
@@ -78,7 +80,7 @@ A todo has a **title** (the goal every session on it works toward), an **initial
 
 ## CLI
 
-`todo menu` (default), `todo add`, `todo sync` (rebuild the sidebar from the database), `todo startup` (import, purge expired trash, sync), `todo event` (used by the plugin's event hook).
+`todo menu` (default), `todo add`, `todo open <task id>` (switch to the task's tab and start its Claude), `todo sync` (rebuild the sidebar from the database), `todo startup` (import, purge expired trash, sync), `todo event` and `todo focus` (used by the plugin's event hooks).
 
 ## Development
 

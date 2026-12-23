@@ -100,12 +100,49 @@ def test_set_done_and_undone(store):
     assert not store.set_done(a.id, False).done
 
 
-def test_progress_counts_done_subtasks(store):
+def test_done_tasks_leave_the_list_but_stay_gettable(store):
     a = store.add_task("A")
     s1 = store.add_task("a1", parent_id=a.id)
     store.add_task("a2", parent_id=a.id)
     store.set_done(s1.id, True)
-    assert store.get(a.id).progress() == (1, 2)
+    assert [s.title for s in store.get(a.id).subtasks] == ["a2"]
+    assert [s.title for s in store.list_tasks()[0].subtasks] == ["a2"]
+    full = store.get(a.id, include_done_subtasks=True)
+    assert [s.title for s in full.subtasks] == ["a1", "a2"]
+    assert store.get(s1.id).done
+    b = store.add_task("B")
+    store.set_done(b.id, True)
+    assert [t.title for t in store.list_tasks()] == ["A"]
+    assert store.find_by_title("B") is None
+
+
+def test_list_done_newest_first_with_parents_and_bundles(store):
+    a = store.add_task("A")
+    early = store.add_task("early", parent_id=a.id)
+    late = store.add_task("late", parent_id=a.id)
+    store.update_task(early.id, done_at="2026-01-01T00:00:00+00:00")
+    store.update_task(late.id, done_at="2026-01-03T00:00:00+00:00")
+    store.update_task(a.id, done_at="2026-01-03T00:00:00+00:00")  # late finished with A
+    other = store.add_task("Other")
+    lone = store.add_task("lone", parent_id=other.id)
+    store.update_task(lone.id, done_at="2026-01-02T00:00:00+00:00")
+    done = store.list_done()
+    assert [(t.title, p.title if p else None) for t, p in done] == [
+        ("A", None),
+        ("lone", "Other"),
+        ("early", "A"),
+    ]
+    assert [s.title for s in done[0][0].subtasks] == ["late"]
+
+
+def test_delete_done_before_cutoff(store):
+    a = store.add_task("A")
+    old = store.add_task("old", parent_id=a.id)
+    new = store.add_task("new", parent_id=a.id)
+    store.update_task(old.id, done_at="2026-01-01T00:00:00+00:00")
+    store.update_task(new.id, done_at="2026-02-01T00:00:00+00:00")
+    assert store.delete_done_before("2026-01-15T00:00:00+00:00") == [old.id]
+    assert store.get(old.id) is None and store.get(new.id) is not None
 
 
 def test_delete_main_task_cascades_to_subtasks(store):

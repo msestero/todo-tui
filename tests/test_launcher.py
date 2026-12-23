@@ -7,8 +7,6 @@ The real herdr behaviour these mirror was checked by hand against herdr 0.9.5.
 
 from __future__ import annotations
 
-import subprocess
-
 import pytest
 
 import launcher
@@ -317,35 +315,56 @@ def test_close_workspace_absent(fake):
     assert launcher.close_workspace("Nope") == "absent"
 
 
-# ---------------------------------------------------------------- session popup
+# ---------------------------------------------------------------- open from the menu
 
 
-def test_session_popup_command_opens_plugin_pane_with_task_and_retries(monkeypatch):
-    monkeypatch.setenv("HERDR_BIN_PATH", "/opt/herdr")
-    argv = launcher.session_popup_command("abc123", attempts=3, pause=0.1)
-    assert argv[:2] == ["sh", "-c"]
-    script = argv[2]
-    assert "/opt/herdr plugin pane open --plugin todo-tui --entrypoint session" in script
-    assert "TODO_TUI_TASK=abc123" in script
-    assert "-lt 3" in script and "sleep 0.1" in script
+def test_open_detached_runs_todo_open_in_background(monkeypatch):
+    seen = {}
+
+    class FakePopen:
+        def __init__(self, argv, **kwargs):
+            seen["argv"], seen["kwargs"] = argv, kwargs
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", FakePopen)
+    launcher.open_detached("abc-123")
+    assert seen["argv"][0].endswith("/todo") and seen["argv"][1:] == ["open", "abc-123"]
+    assert seen["kwargs"]["start_new_session"] is True
 
 
-def test_session_popup_command_rejects_odd_task_ids():
+def test_open_detached_rejects_odd_task_ids():
     with pytest.raises(ValueError):
-        launcher.session_popup_command("x; rm -rf /")
+        launcher.open_detached("x; rm -rf /")
 
 
-def test_session_popup_command_runs_and_stops_on_success(tmp_path, monkeypatch):
-    """Run the real shell loop against a fake herdr that is busy twice."""
-    counter = tmp_path / "n"
-    fake = tmp_path / "herdr"
-    fake.write_text(
-        "#!/bin/sh\n"
-        f"n=$(cat {counter} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {counter}\n"
-        '[ "$n" -ge 3 ]\n'
-    )
-    fake.chmod(0o755)
-    monkeypatch.setenv("HERDR_BIN_PATH", str(fake))
-    result = subprocess.run(launcher.session_popup_command("t1", attempts=5, pause=0.01))
-    assert result.returncode == 0
-    assert counter.read_text().strip() == "3"
+def test_start_agent_treats_name_taken_as_switched(monkeypatch):
+    def taken(*args, **kwargs):
+        raise launcher.HerdrError("taken", "agent_name_taken")
+
+    monkeypatch.setattr(launcher, "_herdr", taken)
+    assert launcher.start_agent("todo-1", "p1", ["--session-id", "s"]) == "switched"
+
+
+def test_root_pane_is_first_pane_of_the_tab(monkeypatch):
+    panes = [
+        {"pane_id": "w1:p1", "tab_id": "w1:t1"},
+        {"pane_id": "w1:p4", "tab_id": "w1:t2"},
+        {"pane_id": "w1:p5", "tab_id": "w1:t2"},
+    ]
+    monkeypatch.setattr(launcher, "_herdr", lambda *a, **k: {"panes": panes})
+    assert launcher.root_pane("w1", "w1:t2") == "w1:p4"
+    assert launcher.root_pane("w1", "w1:t9") is None
+
+
+def test_create_task_tab_is_unfocused_and_stacks_folder_panes(monkeypatch):
+    calls = []
+
+    def fake(*args, **kwargs):
+        calls.append(args)
+        if args[:2] == ("tab", "create"):
+            return {"tab": {"tab_id": "w1:t2"}, "root_pane": {"pane_id": "w1:p3"}}
+        return {"pane": {"pane_id": f"w1:p{len(calls) + 3}"}}
+
+    monkeypatch.setattr(launcher, "_herdr", fake)
+    assert launcher.create_task_tab("w1", "Part", ["/a", "/b"]) == ("w1:t2", "w1:p3")
+    assert "--no-focus" in calls[0] and calls[0][calls[0].index("--label") + 1] == "Part"
+    assert [c[:2] for c in calls[1:]] == [("pane", "split"), ("pane", "split")]

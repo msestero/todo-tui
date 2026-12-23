@@ -131,11 +131,7 @@ def restore_session(store: Store, session_id: str) -> bool:
     return True
 
 
-def purge_expired(
-    store: Store, *, days: int = RETENTION_DAYS, now: datetime | str | None = None
-) -> list[str]:
-    """Delete sessions trashed more than `days` ago, files and rows. Returns
-    the purged session ids."""
+def _cutoff(days: int, now: datetime | str | None) -> str:
     if now is None:
         current = datetime.now(UTC)
     elif isinstance(now, str):
@@ -144,18 +140,43 @@ def purge_expired(
         current = now
     if current.tzinfo is None:
         current = current.replace(tzinfo=UTC)
-    cutoff = (current.astimezone(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+    return (current.astimezone(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def delete_session(store: Store, session_id: str) -> bool:
+    """Permanently delete a trashed session's files and row. Returns False if
+    it was not in the trash."""
+    entry = store.get_trash(session_id)
+    if entry is None:
+        return False
+    session_trash = trash_dir() / entry.session_id
+    if session_trash.is_dir():
+        shutil.rmtree(session_trash)
+    for item in entry.files:
+        stored = Path(item["stored"])
+        if stored.is_dir():
+            shutil.rmtree(stored, ignore_errors=True)
+        elif stored.exists():
+            stored.unlink()
+    store.remove_trash(entry.session_id)
+    return True
+
+
+def purge_expired(
+    store: Store, *, days: int = RETENTION_DAYS, now: datetime | str | None = None
+) -> list[str]:
+    """Delete sessions trashed more than `days` ago, files and rows. Returns
+    the purged session ids."""
     purged: list[str] = []
-    for entry in store.trashed_before(cutoff):
-        session_trash = trash_dir() / entry.session_id
-        if session_trash.is_dir():
-            shutil.rmtree(session_trash)
-        for item in entry.files:
-            stored = Path(item["stored"])
-            if stored.is_dir():
-                shutil.rmtree(stored, ignore_errors=True)
-            elif stored.exists():
-                stored.unlink()
-        store.remove_trash(entry.session_id)
+    for entry in store.trashed_before(_cutoff(days, now)):
+        delete_session(store, entry.session_id)
         purged.append(entry.session_id)
     return purged
+
+
+def purge_expired_tasks(
+    store: Store, *, days: int = RETENTION_DAYS, now: datetime | str | None = None
+) -> list[str]:
+    """Delete tasks that have been done (in the task trash) for more than
+    `days`. Returns the deleted task ids."""
+    return store.delete_done_before(_cutoff(days, now))

@@ -16,7 +16,9 @@ functions, so tests can swap them for fakes through sys.modules.
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import launcher
@@ -90,7 +92,9 @@ def _claim_session(
         return None
     owner = store.find_by_session(session_id)
     if owner is not None and owner.id != task_id:
-        raise ValueError(f"Session {session_id} already belongs to '{owner.title}'")
+        if not owner.done:
+            raise ValueError(f"Session {session_id} already belongs to '{owner.title}'")
+        store.update_task(owner.id, session_id=None)  # the trashed task gives it up
     import sessions
 
     if sessions.in_trash(store, session_id):
@@ -196,140 +200,246 @@ def set_collapsed(store: Store, task_id: str, collapsed: bool) -> Task:
     return updated
 
 
-# ---------------------------------------------------------------- open
+# ---------------------------------------------------------------- sessions in herdr
+#
+# A main task is a herdr workspace; the main task's session runs in the tab
+# labelled with its title, and every open subtask gets a tab labelled with its
+# own title. Tabs are created when the workspace is visited, and a task's
+# Claude starts when its tab is focused (herdr's tab.focused hook runs
+# `todo focus`), so clicking a todo in the sidebar, or a subtask's tab, brings
+# its session up.
 
 
-@dataclass(frozen=True)
-class SessionLaunch:
-    """How to run a task's agent: the folder to start in and the command line."""
-
-    cwd: str
-    argv: list[str]
-
-
-def _prepare(store: Store, task_id: str) -> tuple[Task, Task, list[str], list[str]]:
-    """Get everything ready to start or resume a task's agent session: the
-    main task's folder and workspace, AGENTS.md, the context file, and the
-    session id (minted on first open, restored from the trash if needed).
-    Returns (main, task, folders, claude args)."""
-    import context
-    import sessions
+def _folders(main: Task) -> list[str]:
+    """The main task's folder first (it must exist), then extra folders that do."""
     import sync
 
-    task = _require(store, task_id)
-    if task.agent_kind not in SUPPORTED_AGENTS:
-        raise ValueError(f"agent '{task.agent_kind}' is not supported yet")
-    main = main_of(store, task)
-    sub = None if task.is_main else task
-
-    sync.sync_task(store, main)
-    main = _require(store, main.id)  # sync may have given it a folder
-    folder = Path(sync.task_folder(main))
-    context.ensure_agents_md(main)
-    context_file = launcher.write_context(task.id, context.build_context(main, sub))
-
-    if task.session_id:
-        resume = True
-        if sessions.in_trash(store, task.session_id):
-            sessions.restore_session(store, task.session_id)
-        session_id = task.session_id
-    else:
-        resume = False
-        session_id = str(uuid.uuid4())
-        store.update_task(task.id, session_id=session_id)
-
-    folders = [str(folder)]
+    folders = [str(sync.task_folder(main))]
     for extra in main.folders[1:]:
         path = Path(extra).expanduser()
         if path.is_dir() and str(path) not in folders:
             folders.append(str(path))
-    return main, task, folders, launcher.claude_args(session_id, resume, context_file)
+    return folders
 
 
-def prepare_session(store: Store, task_id: str) -> SessionLaunch:
-    """The command that runs a task's Claude session in the popup: started in
-    the main task's folder, with the goal context and the task's session."""
-    _main, _task, folders, args = _prepare(store, task_id)
-    return SessionLaunch(folders[0], ["claude", *args])
+def _session_args(store: Store, main: Task, task: Task) -> list[str]:
+    """AGENTS.md, the context file and the session id (minted on first open,
+    restored from the trash if needed); returns the claude arguments."""
+    import context
+    import sessions
+
+    context.ensure_agents_md(main)
+    context_file = launcher.write_context(
+        task.id, context.build_context(main, None if task.is_main else task)
+    )
+    if task.session_id:
+        if sessions.in_trash(store, task.session_id):
+            sessions.restore_session(store, task.session_id)
+        return launcher.claude_args(task.session_id, True, context_file)
+    session_id = str(uuid.uuid4())
+    store.update_task(task.id, session_id=session_id)
+    return launcher.claude_args(session_id, False, context_file)
+
+
+def _sync_main(store: Store, main: Task) -> tuple[Task, str]:
+    """Make sure the main task has its folder and workspace. Returns the
+    refreshed main task and the workspace id."""
+    import sync
+
+    workspace_id = sync.sync_task(store, main)
+    return _require(store, main.id), workspace_id
+
+
+def layout(store: Store, main: Task, workspace_id: str) -> dict[str, str]:
+    """Give the main task and each open subtask a tab in the workspace, found
+    by label (the task's title). Missing tabs are created unfocused; a
+    workspace without a tab for the main task has its first unclaimed tab
+    renamed to it. Returns task id -> tab id."""
+    tabs = launcher.list_tabs(workspace_id)
+    by_label: dict[str, str] = {}
+    for tab in tabs:
+        by_label.setdefault(str(tab.get("label", "")), tab["tab_id"])
+    folders = _folders(main)
+    result: dict[str, str] = {}
+
+    if main.title in by_label:
+        result[main.id] = by_label[main.title]
+    else:
+        sub_titles = {s.title for s in main.subtasks}
+        spare = next((t for t in tabs if t.get("label") not in sub_titles), None)
+        if spare is not None:
+            launcher.rename_tab(spare["tab_id"], main.title)
+            result[main.id] = spare["tab_id"]
+            by_label[main.title] = spare["tab_id"]
+        else:
+            result[main.id], _ = launcher.create_task_tab(workspace_id, main.title, folders)
+
+    for sub in main.subtasks:
+        if sub.title in by_label and by_label[sub.title] != result[main.id]:
+            result[sub.id] = by_label[sub.title]
+        else:
+            result[sub.id], _ = launcher.create_task_tab(workspace_id, sub.title, folders)
+            by_label[sub.title] = result[sub.id]
+    return result
+
+
+@contextmanager
+def _start_lock(task_id: str):
+    """Only one process starts a task's Claude at a time (the picker and the
+    focus hook can both try). Yields False when another process holds it."""
+    import fcntl
+
+    lock_dir = Path(launcher.cache_dir()) / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with open(lock_dir / f"{task_id}.lock", "w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def start_in_tab(store: Store, task: Task, main: Task, workspace_id: str, tab_id: str) -> str:
+    """Start the task's Claude in its tab unless it is already running.
+    Returns "switched" (already running, or being started), "ready" or "waiting"."""
+    if task.agent_kind not in SUPPORTED_AGENTS:
+        raise ValueError(f"agent '{task.agent_kind}' is not supported yet")
+    with _start_lock(task.id) as acquired:
+        if not acquired or launcher.find_agent(agent_name(task)) is not None:
+            return "switched"
+        pane = launcher.root_pane(workspace_id, tab_id)
+        if pane is None:
+            raise launcher.HerdrError(f"tab {tab_id} has no pane")
+        task = _require(store, task.id)
+        return launcher.start_agent(agent_name(task), pane, _session_args(store, main, task))
 
 
 def open_session(store: Store, task_id: str) -> str:
-    """Show the task's agent session in a herdr tab, starting or resuming it.
-    Returns launcher.open_row's outcome: "switched", "ready" or "waiting"."""
-    main, task, folders, args = _prepare(store, task_id)
-    return launcher.open_row(target_for(main, task), folders, args)
+    """Show the task's session: switch to its tab (building the workspace's
+    tabs if needed) and start its Claude there if it isn't running.
+    Returns "switched", "ready" or "waiting"."""
+    task = _require(store, task_id)
+    if task.done:
+        raise ValueError(f"'{task.title}' is in the trash; restore it first")
+    if task.agent_kind not in SUPPORTED_AGENTS:
+        raise ValueError(f"agent '{task.agent_kind}' is not supported yet")
+    launcher.ensure_server()
+    main, workspace_id = _sync_main(store, main_of(store, task))
+    live = launcher.find_agent(agent_name(task))
+    if live is not None:
+        launcher.focus(live.workspace_id, live.tab_id)
+        return "switched"
+    tab_id = layout(store, main, workspace_id)[task.id]
+    launcher.focus(workspace_id, tab_id)
+    return start_in_tab(store, task, main, workspace_id, tab_id)
 
 
-# ---------------------------------------------------------------- complete / delete
+def on_tab_focused(store: Store, workspace_id: str, tab_id: str) -> str | None:
+    """herdr focused a tab (a click in the sidebar or the tab bar). If the
+    workspace is a todo, make sure its tabs exist and start the focused
+    tab's Claude. Returns the outcome, or None when there is nothing to do."""
+    try:
+        label = launcher._herdr("workspace", "get", workspace_id)["workspace"]["label"]
+    except (launcher.HerdrError, KeyError):
+        return None
+    main = store.find_by_title(label)
+    if main is None:
+        return None
+    main, workspace_id = _sync_main(store, main)
+    tabs = layout(store, main, workspace_id)
+    task_id = next((tid for tid, tab in tabs.items() if tab == tab_id), None)
+    if task_id is None:
+        return None
+    task = _require(store, task_id)
+    if task.agent_kind not in SUPPORTED_AGENTS:
+        return None
+    return start_in_tab(store, task, main, workspace_id, tab_id)
 
 
-def _finish_main(store: Store, main: Task, *, verb: str) -> CompleteResult:
-    """Close the main task's workspace, trash every session, drop the task."""
-    if _close(launcher.close_workspace, main.title) == "busy":
-        return CompleteResult(
-            f"Claude is still busy in '{main.title}'. Let it finish or stop it first.", False
-        )
-    _trash_session(store, main, main)
-    for sub in main.subtasks:
-        _trash_session(store, sub, main)
-    store.delete_task(main.id)
-    sync_now(store)
-    return CompleteResult(f"{verb}: {main.title}. Its sessions are in the trash for 30 days.", True)
+# ---------------------------------------------------------------- done / trash / restore
+
+
+def _busy(task: Task) -> CompleteResult:
+    return CompleteResult(
+        f"Claude is still busy in '{task.title}'. Let it finish or stop it first.", False
+    )
 
 
 def complete(store: Store, task_id: str) -> CompleteResult:
-    """Check a task off. A subtask's tab closes and its session goes to the
-    trash; when the last subtask is done, the main task completes too. A main
-    task closes its workspace and leaves the list. Nothing happens while the
-    task's Claude is working or waiting on a question."""
+    """Check a task off: it leaves the list for the trash (restorable for 30
+    days) and its session goes to the session trash. A subtask's tab closes;
+    a main task's workspace closes and its open subtasks go with it. Nothing
+    happens while the task's Claude is working or waiting on a question."""
     task = _require(store, task_id)
+    if task.done:
+        return CompleteResult(f"'{task.title}' is already in the trash.", False)
     main = main_of(store, task)
     if task.is_main:
-        return _finish_main(store, main, verb="Done")
+        if _close(launcher.close_workspace, main.title) == "busy":
+            return _busy(main)
+        # Microseconds, so only the subtasks finished here share the main
+        # task's stamp (restore brings exactly those back).
+        stamp = datetime.now(UTC).isoformat(timespec="microseconds")
+        for t in (main, *main.subtasks):
+            store.update_task(t.id, done_at=stamp)
+            _trash_session(store, t, main)
+        sync_now(store)
+        return CompleteResult(f"Done: {main.title}. It's in the trash for 30 days.", True)
 
     if _close(launcher.close_row, target_for(main, task)) == "busy":
-        return CompleteResult(
-            f"Claude is still busy in '{task.title}'. Let it finish or stop it first.", False
-        )
+        return _busy(task)
     store.set_done(task.id, True)
     _trash_session(store, task, main)
-    main = _require(store, main.id)
-    if main.subtasks and all(s.done for s in main.subtasks):
-        finished = _finish_main(store, main, verb="Done")
-        if finished.closed:
-            return finished
-        sync_now(store)
-        return CompleteResult(f"Done: {task.title}. {finished.message}", True)
     sync_now(store)
-    return CompleteResult(f"Done: {task.title}", True)
+    return CompleteResult(f"Done: {task.title}. It's in the trash for 30 days.", True)
 
 
-def uncomplete(store: Store, task_id: str) -> Task:
-    """Reopen a done subtask. Its session stays in the trash until it is
-    opened again (open_session restores it)."""
+# Deleting from the list is the same as finishing: the task goes to the trash.
+delete = complete
+
+
+def restore(store: Store, task_id: str) -> Task:
+    """Bring a task back from the trash. A main task comes back with the
+    subtasks that were finished along with it; a subtask whose main task is
+    in the trash brings that main task back too. Sessions come out of the
+    session trash when they are next opened."""
     task = _require(store, task_id)
+    if not task.done:
+        return task
     if task.is_main:
-        raise ValueError("main tasks leave the list when done; add a new one instead")
-    updated = store.set_done(task.id, False)
+        full = store.get(task.id, include_done_subtasks=True)
+        assert full is not None
+        for sub in full.subtasks:
+            if sub.done_at == task.done_at:
+                store.update_task(sub.id, done_at=None)
+        store.update_task(task.id, done_at=None)
+    else:
+        parent = _require(store, task.parent_id or "")
+        if parent.done:
+            store.update_task(parent.id, done_at=None)
+        store.update_task(task.id, done_at=None)
     sync_now(store)
-    return updated
+    return _require(store, task.id)
 
 
-def delete(store: Store, task_id: str) -> CompleteResult:
-    """Remove a task without finishing it. Same clean-up as completing:
-    its tab or workspace closes and its sessions go to the trash."""
-    task = _require(store, task_id)
-    main = main_of(store, task)
-    if task.is_main:
-        return _finish_main(store, main, verb="Deleted")
-    if _close(launcher.close_row, target_for(main, task)) == "busy":
-        return CompleteResult(
-            f"Claude is still busy in '{task.title}'. Let it finish or stop it first.", False
-        )
-    _trash_session(store, task, main)
+def delete_forever(store: Store, task_id: str) -> None:
+    """Permanently delete a task in the trash (a main task with its
+    subtasks) and its trashed sessions."""
+    import sessions
+
+    task = store.get(task_id, include_done_subtasks=True)
+    if task is None:
+        return
+    if not task.done:
+        raise ValueError(f"'{task.title}' is not in the trash")
+    for t in (task, *task.subtasks):
+        if t.session_id and (t is task or t.done):
+            sessions.delete_session(store, t.session_id)
     store.delete_task(task.id)
-    sync_now(store)
-    return CompleteResult(f"Deleted: {task.title}", True)
 
 
 # ---------------------------------------------------------------- startup
@@ -348,6 +458,9 @@ def startup(store: Store) -> list[str]:
     purged = sessions.purge_expired(store)
     if purged:
         messages.append(f"purged {len(purged)} expired session(s) from the trash")
+    expired = sessions.purge_expired_tasks(store)
+    if expired:
+        messages.append(f"deleted {len(expired)} task(s) that were in the trash for 30 days")
     try:
         sync_now(store)
     except SyncFailed as e:

@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import time
@@ -159,6 +158,47 @@ def focus(workspace_id: str, tab_id: str) -> None:
     _herdr("tab", "focus", tab_id)
 
 
+def list_tabs(workspace_id: str) -> list[dict]:
+    """The workspace's tabs, in order: dicts with tab_id, label, focused."""
+    return _herdr("tab", "list", "--workspace", workspace_id).get("tabs", [])
+
+
+def root_pane(workspace_id: str, tab_id: str) -> str | None:
+    """A tab's first pane (where its Claude runs), or None."""
+    for pane in _herdr("pane", "list", "--workspace", workspace_id).get("panes", []):
+        if pane.get("tab_id") == tab_id:
+            return pane["pane_id"]
+    return None
+
+
+def create_task_tab(workspace_id: str, label: str, folders: list[str]) -> tuple[str, str]:
+    """A new unfocused tab for a task: its first pane (left, for Claude) plus a
+    shell per folder on the right. Returns (tab id, first pane id)."""
+    created = _herdr(
+        "tab", "create", "--workspace", workspace_id, "--cwd", folders[0],
+        "--label", label, "--no-focus",
+    )  # fmt: skip
+    pane = created["root_pane"]["pane_id"]
+    _stack_folder_panes(pane, folders)
+    return created["tab"]["tab_id"], pane
+
+
+def rename_tab(tab_id: str, label: str) -> None:
+    _herdr("tab", "rename", tab_id, label)
+
+
+def start_agent(agent_name: str, pane: str, claude_args: list[str]) -> str:
+    """Start Claude as herdr agent `agent_name` in `pane`. Returns "ready",
+    "waiting" (stopped at a startup question) or "switched" (the name is
+    already taken: another start won the race)."""
+    try:
+        return _start_claude(agent_name, pane, claude_args)
+    except HerdrError as e:
+        if e.code == "agent_name_taken":
+            return "switched"
+        raise
+
+
 def list_agents() -> list[dict]:
     """Every live agent herdr knows about (one call, for status lookups)."""
     return _herdr("agent", "list").get("agents", [])
@@ -285,8 +325,13 @@ def claude_args(session_id: str, resume: bool, context_file: Path | None = None)
 
 
 def context_dir() -> Path:
+    return cache_dir() / "context"
+
+
+def cache_dir() -> Path:
+    """todo-tui's cache folder (context files, start locks)."""
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(base) / "todo-tui" / "context"
+    return Path(base) / "todo-tui"
 
 
 def write_context(row_id: str, text: str) -> Path:
@@ -365,40 +410,17 @@ def _spawn_terminal(command: list[str]) -> None:
     subprocess.Popen([term, flag, *command], start_new_session=True)
 
 
-# ---------------------------------------------------------------- session popup
-
-# The plugin pane entrypoint (herdr-plugin.toml) that runs `todo session`.
-PLUGIN_ID = "todo-tui"
-SESSION_ENTRYPOINT = "session"
+# ---------------------------------------------------------------- open from the menu
 
 
-def session_popup_command(task_id: str, attempts: int = 25, pause: float = 0.2) -> list[str]:
-    """Shell command that opens the task's session popup. herdr shows one
-    popup at a time and refuses a new one (ui_busy) while the todo menu popup
-    is still closing, so it retries for a few seconds."""
+def open_detached(task_id: str) -> None:
+    """Run `todo open <task id>` in the background, so the menu popup can
+    close first (focusing a tab under an open popup leaves the popup on top)."""
     if not task_id.replace("-", "").isalnum():
         raise ValueError(f"bad task id {task_id!r}")
-    open_cmd = " ".join(
-        [
-            shlex.quote(herdr_binary()),
-            "plugin", "pane", "open", "--plugin", PLUGIN_ID,
-            "--entrypoint", SESSION_ENTRYPOINT,
-            "--env", shlex.quote(f"TODO_TUI_TASK={task_id}"),
-        ]
-    )  # fmt: skip
-    script = (
-        f"i=0; while [ $i -lt {attempts} ]; do "
-        f"{open_cmd} >/dev/null 2>&1 && exit 0; "
-        f"i=$((i+1)); sleep {pause}; done; exit 1"
-    )
-    return ["sh", "-c", script]
-
-
-def open_session_popup(task_id: str) -> None:
-    """Open the task's session popup in the background, so the calling popup
-    can exit first."""
+    todo = Path(__file__).resolve().parent.parent / "todo"
     subprocess.Popen(
-        session_popup_command(task_id),
+        [str(todo), "open", task_id],
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
