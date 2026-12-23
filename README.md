@@ -53,6 +53,7 @@ In the popup:
 |---|---|
 | `enter` / `c` | Open the selected task's Claude session in a popup |
 | `e` | Edit the selected task's settings |
+| `←` / `→` / `z` | Collapse / expand / toggle the selected todo's subtasks (also folds them in herdr's sidebar) |
 | `a` | Add a main todo |
 | `s` | Add a subtask to the selected todo |
 | `space` | Check off (or un-check a subtask) |

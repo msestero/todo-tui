@@ -16,6 +16,9 @@ plugin reports on the workspace:
 herdr strips leading spaces from token values, so the indent is made of
 U+2800 (braille blank): it renders as empty space but is not whitespace.
 
+A collapsed main task shows only its $progress (its subtask lines are
+cleared), with COLLAPSED_MARK in front so it reads as folded.
+
 herdr hides a sidebar row whose tokens are all unset, so an entry is exactly as
 tall as its subtask list. Empty token values are cleared rather than set.
 
@@ -100,6 +103,7 @@ def _busy(status: str | None) -> str | None:
 # Subtask lines: indent herdr won't strip, and the done marker the rules dim.
 SUB_INDENT = "\u2800\u2800"
 DONE_MARK = "\u2713"
+COLLAPSED_MARK = "\u25b8"  # shown before the progress of a collapsed main task
 
 
 def sidebar_tokens(main: Task, agent_status: dict[str, str]) -> dict[str, str]:
@@ -113,9 +117,12 @@ def sidebar_tokens(main: Task, agent_status: dict[str, str]) -> dict[str, str]:
     main_busy = _busy(agent_status.get(agent_name(main)))
     if main_busy:
         parts.append(main_busy)
-    tokens = {"progress": _clip(" · ".join(parts))}
+    progress = " · ".join(parts)
+    if main.collapsed and total:
+        progress = f"{COLLAPSED_MARK} {progress}"
+    tokens = {"progress": _clip(progress)}
 
-    subs = main.subtasks
+    subs = [] if main.collapsed else main.subtasks
     shown = subs if len(subs) <= MAX_SUB_LINES else subs[: MAX_SUB_LINES - 1]
     for i, token in enumerate(SUB_TOKENS):
         if i < len(shown):

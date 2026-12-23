@@ -339,3 +339,17 @@ def test_install_sidebar_config_refuses_foreign_spaces_table(tmp_path):
     with pytest.raises(sync.SyncError):
         sync.install_sidebar_config(cfg)
     assert cfg.read_text() == original
+
+
+def test_collapsed_main_hides_subtask_lines_and_marks_progress():
+    main = _main(subs=[("a", True), ("b", False)])
+    main.collapsed = True
+    tokens = sync.sidebar_tokens(main, {"todo-m1": "working"})
+    assert tokens["progress"] == f"{sync.COLLAPSED_MARK} 1/2 · working"
+    assert all(tokens[t] == "" for t in sync.SUB_TOKENS)
+
+
+def test_collapsed_main_without_subtasks_has_no_mark():
+    main = _main()
+    main.collapsed = True
+    assert sync.sidebar_tokens(main, {})["progress"] == ""

@@ -184,6 +184,18 @@ def edit(store: Store, task_id: str, **fields) -> Task:
     return updated
 
 
+def set_collapsed(store: Store, task_id: str, collapsed: bool) -> Task:
+    """Collapse (hide subtasks) or expand a main task, in the picker and in
+    herdr's sidebar. A subtask id collapses its parent."""
+    task = _require(store, task_id)
+    main = main_of(store, task)
+    if main.collapsed == collapsed:
+        return main
+    updated = store.update_task(main.id, collapsed=collapsed)
+    sync_now(store)
+    return updated
+
+
 # ---------------------------------------------------------------- open
 
 

@@ -28,6 +28,7 @@ class Task:
     position: int = 0
     created_at: str = ""
     done_at: str | None = None
+    collapsed: bool = False  # main tasks: subtasks hidden in picker and sidebar
     subtasks: list[Task] = field(default_factory=list)
 
     @property

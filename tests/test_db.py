@@ -149,3 +149,39 @@ def test_foreign_keys_enforced(store):
         store.conn.execute(
             "INSERT INTO tasks (id, parent_id, title, created_at) VALUES ('x','nope','t','now')"
         )
+
+
+def test_collapsed_defaults_false_and_round_trips(tmp_path):
+    store = Store(tmp_path / "t.db")
+    main = store.add_task("Main")
+    assert store.get(main.id).collapsed is False
+    store.update_task(main.id, collapsed=True)
+    assert store.get(main.id).collapsed is True
+    assert store.list_tasks()[0].collapsed is True
+    store.close()
+
+
+def test_v1_database_migrates_to_add_collapsed(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT NOT NULL,
+            initial_context TEXT NOT NULL DEFAULT '', folders TEXT NOT NULL DEFAULT '[]',
+            agent_kind TEXT NOT NULL DEFAULT 'claude', session_id TEXT,
+            position INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, done_at TEXT);
+        CREATE TABLE trash (session_id TEXT PRIMARY KEY, agent_kind TEXT, task_title TEXT,
+            parent_title TEXT, folders TEXT, trashed_at TEXT, files TEXT);
+        INSERT INTO tasks (id, title, created_at) VALUES ('a', 'Old task', '2026-01-01');
+        PRAGMA user_version = 1;
+        """
+    )
+    conn.commit()
+    conn.close()
+    store = Store(path)
+    task = store.get("a")
+    assert task.title == "Old task" and task.collapsed is False
+    assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    store.close()

@@ -29,9 +29,11 @@ from db import Store
 from task import Task
 
 MENU_HINT = (
-    "[b]enter[/] open Claude  [b]e[/] settings  [b]space[/] done  "
+    "[b]enter[/] open Claude  [b]e[/] settings  [b]space[/] done  [b]←/→[/] fold  "
     "[b]a[/] new todo  [b]s[/] new subtask  [b]d[/] delete  [b]esc[/] close"
 )
+EXPANDED_MARK = "▾"
+COLLAPSED_MARK = "▸"
 FORM_HINT = "[b]tab[/] next field  ·  [b]ctrl+s[/] save  ·  [b]esc[/] cancel"
 
 
@@ -142,13 +144,22 @@ class TaskRow(ListItem):
             classes.append("done")
         super().__init__(classes=" ".join(classes))
         self.task_id = task.id
-        self._title = task.title
+        self._title = row_title(task)
         self._meta = row_meta(task)
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="row"):
             yield Label(self._title, classes="title", markup=False)
             yield Label(self._meta, classes="meta", markup=False)
+
+
+def row_title(task: Task) -> str:
+    """Picker title: main tasks with subtasks get a fold marker."""
+    if task.is_main and task.subtasks:
+        return f"{COLLAPSED_MARK if task.collapsed else EXPANDED_MARK} {task.title}"
+    if task.is_main:
+        return f"  {task.title}"
+    return task.title
 
 
 def row_meta(task: Task) -> str:
@@ -166,11 +177,13 @@ def row_meta(task: Task) -> str:
 
 
 def flatten(mains: list[Task]) -> list[Task]:
-    """Picker order: each main task followed by its subtasks."""
+    """Picker order: each main task followed by its subtasks, unless the main
+    task is collapsed."""
     rows: list[Task] = []
     for main in mains:
         rows.append(main)
-        rows.extend(main.subtasks)
+        if not main.collapsed:
+            rows.extend(main.subtasks)
     return rows
 
 
@@ -198,6 +211,9 @@ class MenuApp(App[None]):
         Binding("a", "add_main", "New todo"),
         Binding("s", "add_sub", "New subtask"),
         Binding("d", "delete", "Delete"),
+        Binding("left", "fold(True)", "Collapse"),
+        Binding("right", "fold(False)", "Expand"),
+        Binding("z", "fold_toggle", "Fold"),
         Binding("escape", "close", "Close"),
         Binding("q", "close", "Close"),
     ]
@@ -360,6 +376,21 @@ class MenuApp(App[None]):
         if isinstance(result, flows.CompleteResult):
             self.notify(result.message, severity="information" if result.closed else "warning")
         self.refresh_rows()
+
+    def action_fold(self, collapsed: bool) -> None:
+        """Collapse or expand the selected todo (on a subtask: its parent). The
+        cursor lands on the todo, since its subtasks may disappear."""
+        main = self.selected_main()
+        if main is None:
+            return
+        if main.collapsed != collapsed:
+            self.run_flow(flows.set_collapsed, self.store, main.id, collapsed)
+        self.refresh_rows(select_id=main.id)
+
+    def action_fold_toggle(self) -> None:
+        main = self.selected_main()
+        if main is not None:
+            self.action_fold(not main.collapsed)
 
     def action_open(self) -> None:
         """Close the picker and open the task's Claude session in its own popup

@@ -212,6 +212,19 @@ def test_edit_keeping_own_session_is_allowed(env):
 # ---------------------------------------------------------------- open
 
 
+def test_set_collapsed_from_subtask_folds_parent_and_syncs(env, monkeypatch):
+    synced = []
+    monkeypatch.setattr(flows, "sync_now", lambda st: synced.append(1))
+    main = flows.add_main(env.store, "Main")
+    sub = flows.add_sub(env.store, main.id, "Part")
+    synced.clear()
+    assert flows.set_collapsed(env.store, sub.id, True).collapsed
+    assert env.store.get(main.id).collapsed
+    assert not env.store.get(sub.id).collapsed
+    flows.set_collapsed(env.store, main.id, True)  # no change: no sync
+    assert synced == [1]
+
+
 def test_open_fresh_main_mints_session_and_starts_claude(env):
     main = flows.add_main(env.store, "Main")
     assert flows.open_session(env.store, main.id) == "ready"

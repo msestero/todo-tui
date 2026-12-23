@@ -77,10 +77,10 @@ async def test_picker_lists_every_todo_with_indented_subtasks_and_no_checkboxes(
         await pilot.pause()
         rows = _rows(app)
         assert [(t, m) for t, m, _ in rows] == [
-            ("Main", "1/2  resume"),
+            ("▾ Main", "1/2  resume"),
             ("Part", ""),
             ("Finished", "done"),
-            ("Other main", ""),
+            ("  Other main", ""),
         ]
         assert "main" in rows[0][2] and "sub" in rows[1][2] and "done" in rows[2][2]
         assert not any("[x]" in t or "[ ]" in t for t, _, _ in rows)
@@ -103,7 +103,7 @@ async def test_titles_are_shown_literally(store):
     app = MenuApp(store, None)
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert _rows(app)[0][0] == "fix [bug] now"
+        assert _rows(app)[0][0] == "  fix [bug] now"
 
 
 @sync
@@ -300,3 +300,40 @@ def test_row_meta():
     assert row_meta(main) == "1/2  resume"
     assert row_meta(main.subtasks[0]) == "done"
     assert row_meta(main.subtasks[1]) == ""
+
+
+@sync
+async def test_left_collapses_from_a_subtask_and_right_expands(store, monkeypatch):
+    synced = []
+    monkeypatch.setattr(flows, "sync_now", lambda st: synced.append(1))
+    main = store.add_task("Main")
+    store.add_task("Part", parent_id=main.id)
+    store.add_task("Other")
+    app = MenuApp(store, None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one("#tasks").index = 1  # on the subtask
+        await pilot.press("left")
+        await pilot.pause()
+        assert store.get(main.id).collapsed
+        assert [t for t, _, _ in _rows(app)] == ["▸ Main", "  Other"]
+        assert app.selected().id == main.id
+        await pilot.press("right")
+        await pilot.pause()
+        assert not store.get(main.id).collapsed
+        assert [t for t, _, _ in _rows(app)] == ["▾ Main", "Part", "  Other"]
+        await pilot.press("z")
+        await pilot.pause()
+        assert store.get(main.id).collapsed
+    assert len(synced) == 3
+
+
+@sync
+async def test_collapsed_state_survives_reopening(store):
+    main = store.add_task("Main")
+    store.add_task("Part", parent_id=main.id)
+    store.update_task(main.id, collapsed=True)
+    app = MenuApp(store, None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert [t for t, _, _ in _rows(app)] == ["▸ Main"]

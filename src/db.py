@@ -25,7 +25,7 @@ from pathlib import Path
 
 from task import Task
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE tasks (
@@ -38,7 +38,8 @@ CREATE TABLE tasks (
     session_id TEXT,
     position INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    done_at TEXT
+    done_at TEXT,
+    collapsed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX tasks_parent ON tasks(parent_id, position);
 CREATE TABLE trash (
@@ -54,7 +55,7 @@ CREATE TABLE trash (
 
 _TASK_COLUMNS = (
     "id, parent_id, title, initial_context, folders, agent_kind, "
-    "session_id, position, created_at, done_at"
+    "session_id, position, created_at, done_at, collapsed"
 )
 
 
@@ -99,6 +100,14 @@ class Store:
             with self.conn:
                 self.conn.executescript(_SCHEMA)
                 self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            return
+        if version < 2:
+            # v2: main tasks can be collapsed (subtasks hidden in picker and sidebar).
+            with self.conn:
+                self.conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0"
+                )
+                self.conn.execute("PRAGMA user_version = 2")
 
     # ------------------------------------------------------------------ tasks
 
@@ -185,7 +194,7 @@ class Store:
         )
         with self.conn:
             self.conn.execute(
-                f"INSERT INTO tasks ({_TASK_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                f"INSERT INTO tasks ({_TASK_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     task.id,
                     task.parent_id,
@@ -197,12 +206,22 @@ class Store:
                     task.position,
                     task.created_at,
                     task.done_at,
+                    int(task.collapsed),
                 ),
             )
         return task
 
     _UPDATABLE = frozenset(
-        {"title", "initial_context", "folders", "agent_kind", "session_id", "position", "done_at"}
+        {
+            "title",
+            "initial_context",
+            "folders",
+            "agent_kind",
+            "session_id",
+            "position",
+            "done_at",
+            "collapsed",
+        }
     )
 
     def update_task(self, task_id: str, **fields) -> Task:
@@ -215,6 +234,8 @@ class Store:
                 raise ValueError("task title must not be empty")
         if "folders" in fields:
             fields["folders"] = json.dumps(list(fields["folders"]))
+        if "collapsed" in fields:
+            fields["collapsed"] = int(bool(fields["collapsed"]))
         if fields:
             assignments = ", ".join(f"{name} = ?" for name in fields)
             with self.conn:
@@ -287,6 +308,7 @@ def _row_to_task(row: sqlite3.Row) -> Task:
         position=row["position"],
         created_at=row["created_at"],
         done_at=row["done_at"],
+        collapsed=bool(row["collapsed"]),
     )
 
 
