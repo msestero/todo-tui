@@ -158,6 +158,49 @@ def focus(workspace_id: str, tab_id: str) -> None:
     _herdr("tab", "focus", tab_id)
 
 
+def list_agents() -> list[dict]:
+    """Every live agent herdr knows about (one call, for status lookups)."""
+    return _herdr("agent", "list").get("agents", [])
+
+
+# ---------------------------------------------------------------- workspaces / metadata
+
+
+def create_workspace(label: str, cwd: str, focus: bool = False) -> str:
+    """Create a workspace labelled `label` (its first tab gets the same label).
+    Returns the workspace id."""
+    created = _herdr(
+        "workspace", "create", "--cwd", cwd, "--label", label,
+        "--focus" if focus else "--no-focus",
+    )  # fmt: skip
+    tab = created["tab"]
+    if tab.get("label") != label:
+        _herdr("tab", "rename", tab["tab_id"], label)
+    return created["workspace"]["workspace_id"]
+
+
+def rename_workspace(workspace_id: str, label: str) -> None:
+    _herdr("workspace", "rename", workspace_id, label)
+
+
+def report_workspace_metadata(
+    workspace_id: str,
+    set_tokens: dict[str, str],
+    clear_tokens: list[str] | tuple[str, ...] = (),
+    source: str = "todo-tui",
+) -> None:
+    """Set and clear `$name` sidebar tokens on a workspace in one call.
+    Values are display-only text; herdr caps them at 80 characters."""
+    if not set_tokens and not clear_tokens:
+        return
+    args = ["workspace", "report-metadata", workspace_id, "--source", source]
+    for name, value in set_tokens.items():
+        args += ["--token", f"{name}={value}"]
+    for name in clear_tokens:
+        args += ["--clear-token", name]
+    _herdr(*args)
+
+
 # ---------------------------------------------------------------- open
 
 

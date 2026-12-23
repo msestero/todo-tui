@@ -1,16 +1,52 @@
 id = "todo-tui"
 name = "Todo TUI"
-version = "0.2.0"
+version = "0.3.0"
 min_herdr_version = "0.9.5"
-description = "A todo list where every task runs its own Claude session"
+description = "herdr's sidebar as a todo list: one workspace and Claude session per task"
 platforms = ["linux"]
 
-# Open the todo list in its own workspace when herdr starts.
+# When herdr starts: import the old JSON list once, purge expired trash, and
+# show every todo in the sidebar.
 [[startup]]
-command = [".venv/bin/python", "src/herdr_plugin.py", "startup"]
+command = ["./todo", "startup"]
 
-# Jump back to the todo list from anywhere (bound in herdr's config.toml).
+# Keep subtask status lines in the sidebar current.
+[[events]]
+on = "pane.agent_status_changed"
+command = ["./todo", "event"]
+
+# The todo popup for the current workspace.
+[[panes]]
+id = "menu"
+title = "Todos"
+placement = "popup"
+width = "70%"
+height = "70%"
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/todo\" menu"]
+
+# The add-todo form on its own.
+[[panes]]
+id = "add"
+title = "New todo"
+placement = "popup"
+width = "70%"
+height = "70%"
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/todo\" add"]
+
+# Key bindings target actions; each action opens its popup pane and passes on
+# the workspace it was invoked from.
+[[actions]]
+id = "menu"
+title = "Todo menu"
+command = ["sh", "-c", "exec \"$HERDR_BIN_PATH\" plugin pane open --plugin todo-tui --entrypoint menu --env TODO_TUI_WORKSPACE=\"$HERDR_WORKSPACE_ID\""]
+
+[[actions]]
+id = "add"
+title = "Add todo"
+command = ["sh", "-c", "exec \"$HERDR_BIN_PATH\" plugin pane open --plugin todo-tui --entrypoint add --env TODO_TUI_WORKSPACE=\"$HERDR_WORKSPACE_ID\""]
+
+# Kept so the existing prefix+t binding (todo-tui.open) keeps working.
 [[actions]]
 id = "open"
-title = "Open todo list"
-command = [".venv/bin/python", "src/herdr_plugin.py", "open"]
+title = "Todo menu"
+command = ["sh", "-c", "exec \"$HERDR_BIN_PATH\" plugin pane open --plugin todo-tui --entrypoint menu --env TODO_TUI_WORKSPACE=\"$HERDR_WORKSPACE_ID\""]

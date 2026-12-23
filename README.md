@@ -1,124 +1,89 @@
 # todo-tui
 
-A terminal todo list with Claude Code integration. Pick a task, press `c`, and it opens in [herdr](https://herdr.dev) with Claude in one pane and shells for each associated folder in the others.
+A [herdr](https://herdr.dev) plugin that turns herdr's sidebar into your todo list. Every main todo is a herdr workspace with its own Claude session; subtasks show as lines under it in the sidebar and get their own Claude sessions as tabs in that workspace. No dates: the list only holds what you're actively working on, and finished sessions wait in a trash bin for 30 days in case you want them back.
 
-Built on [Textual](https://textual.textualize.io/). Storage is a single JSON file at `~/.config/todo-tui/todos.json` (override with `TODO_TUI_DATA`).
-
-![todo-tui](https://img.shields.io/badge/textual-tui-blue)
+```
+ spaces
+ · Todo TUI · 2/5
+   [x] Fix navigation
+   [ ] Show status · blocked
+ · Suite Unknown
+ · Encrypt cookies · 0/1
+   [ ] Multiple profiles
+```
 
 ## Install
 
 ```bash
 git clone git@github.com:msestero/todo-tui.git
 cd todo-tui
-./install.sh             # creates .venv, symlinks `todo` onto PATH
-# or
-./install.sh --binary    # builds a standalone PyInstaller binary
-```
-
-The default install puts `~/.local/bin/todo` on PATH. Override with `PREFIX=/somewhere/else ./install.sh`.
-
-## Run
-
-```bash
-todo
-```
-
-## Key bindings
-
-| Key | Action |
-|---|---|
-| `a` | Add a new todo (today only) |
-| `s` | Add a subtask under the selected todo |
-| `e` | Edit the selected todo or subtask |
-| `c` | Open the selected row's Claude session in herdr |
-| `space` | Toggle done on the selected row |
-| `enter` | Collapse/expand subtasks (task list) — open/select week or day (sidebar) |
-| `h` | Hide/show *done* subtasks for the selected parent |
-| `d` | Delete the selected todo or subtask |
-| `←` / `w` | Focus the week sidebar |
-| `→` | Focus the task list |
-| `t` | Jump to today (re-opens today's week) |
-| `?` | Help |
-| `q` | Quit |
-
-The left-side sidebar lists every week that has todos (oldest at the top). `enter` on a week expands it inline into 7 day rows; only one week is open at a time. `enter` on a day jumps the task list to that day and returns focus there.
-
-Inside the add/edit form: `up`/`down` to move between fields, `enter` saves, `esc` cancels.
-
-## herdr plugin
-
-todo-tui is also a [herdr plugin](https://herdr.dev/tui/docs/plugins/) (`herdr-plugin.toml`). Link it once:
-
-```bash
+./install.sh                          # creates .venv, symlinks `todo` onto PATH
 herdr plugin link ~/Projects/todo-tui
 ```
 
-When herdr starts, the plugin opens a **Todos** workspace running the list. Its "Open todo list" action (`todo-tui.open`) jumps back there from anywhere, and restarts the list if it was quit. Bind it and hide herdr's own sidebar in `~/.config/herdr/config.toml`:
+Then add to `~/.config/herdr/config.toml` (the sidebar block can be installed with `sync.install_sidebar_config`, which keeps it between `# >>> todo-tui sidebar >>>` markers):
 
 ```toml
 [ui]
-sidebar_start_collapsed = true
-sidebar_collapsed_mode = "hidden"
+sidebar_width = 36
 
 [[keys.command]]
 key = "prefix+t"
 type = "plugin_action"
-command = "todo-tui.open"
-description = "open todo list"
+command = "todo-tui.menu"
+description = "todo menu"
+
+[[keys.command]]
+key = "prefix+a"
+type = "plugin_action"
+command = "todo-tui.add"
+description = "add todo"
 ```
 
-## Claude integration
+and run `herdr server reload-config`.
 
-Requires [herdr](https://herdr.dev) on `PATH`. If it isn't running, `c` opens a terminal running it first.
+## Use
 
-`c` opens the row in herdr: each parent todo gets its own workspace, and the parent and each subtask get their own tab inside it, with `claude` on the left and one shell per folder stacked on the right. If neither the selected subtask nor its parent has any folders attached, you're prompted to create one under `~/TodoList/<name>`.
+- `prefix+t` opens the todo popup for the workspace you're in (or the whole list when you're not in a todo's workspace).
+- `prefix+a` adds a todo.
 
-- A fresh row uses `claude --session-id <uuid>` so the session id is captured up front.
-- Subsequent presses on the same row use `claude --resume <uuid>`, or switch to the row's tab if Claude is still running there.
-- The todo and its subtasks are passed to Claude as context on every launch.
-- Checking off a subtask closes its tab; finishing a parent closes its workspace. A tab where Claude is still working or waiting on a question is left open. Sessions stay resumable with `c`.
-- Folders can be edited via `e` (comma-separated). Subtasks inherit folders from their parent if their own list is empty.
+In the popup:
+
+| Key | Action |
+|---|---|
+| `a` | Add a main todo |
+| `s` | Add a subtask to the current todo |
+| `e` | Edit the selected todo or subtask |
+| `space` | Check off (or un-check a subtask) |
+| `c` / `enter` | Open the selected task's Claude session |
+| `d` | Delete the selected task |
+| `esc` / `q` | Close |
+
+A todo has a **title** (the goal every session on it works toward), an **initial context**, a **folder** (main todos; defaults to `~/TodoList/<title>`), and an optional **session id**.
+
+## How sessions work
+
+- Opening a task starts Claude in a tab of the todo's workspace (Claude left, a shell per folder right), or switches to it if it's already running. It resumes the task's session if it has one.
+- Every session is told the main todo's title as its goal, the initial context, the subtask it's working on, and the subtask checklist.
+- All sessions on a todo share `AGENTS.md` in the todo's folder: they read it to see what the others did and record their own progress there.
+- Checking off a subtask closes its tab and moves its session to the trash. Finishing the last subtask, or checking off the main todo, closes the workspace, trashes every session and removes the todo. Nothing closes while a Claude there is working or waiting on a question.
+- The trash keeps sessions for 30 days, then deletes them for good (checked when herdr starts). Putting a trashed session id on a new todo or subtask brings it back, and it resumes in the new workspace.
 
 ## Data
 
-One JSON file, atomically written (tmp + rename) on every mutation:
+- Tasks and the trash index: SQLite at `~/.local/share/todo-tui/todo.db` (override with `TODO_TUI_DB`).
+- Trashed sessions: `~/.local/share/todo-tui/trash/<session id>/` (override with `TODO_TUI_TRASH`).
+- The old JSON list (`~/.config/todo-tui/todos.json`) is imported once on first start and renamed to `todos.json.imported`.
 
-```json
-{
-  "todos": [{
-    "id": "abcd1234",
-    "text": "Buy milk",
-    "date": "2026-05-21",
-    "done": false,
-    "subtasks": [{"id": "ef567890", "text": "Stop", "done": false,
-                  "folders": [], "claude_session_id": null}],
-    "folders": ["~/projects/milk"],
-    "claude_session_id": "01HXYZ..."
-  }]
-}
-```
+## CLI
 
-Past-dated incomplete todos are auto-rolled forward to today on launch.
+`todo menu` (default), `todo add`, `todo sync` (rebuild the sidebar from the database), `todo startup` (import, purge expired trash, sync), `todo event` (used by the plugin's event hook).
 
 ## Development
 
-```
-src/        # all source modules
-tests/      # pytest tests (non-UI: serialization, store, flatten, completion)
-todo        # bash launcher
-install.sh  # symlink or PyInstaller install
-```
-
-Run tests:
-
 ```bash
-.venv/bin/pip install pytest
 .venv/bin/python -m pytest tests/
+.venv/bin/ruff check src/ tests/ && .venv/bin/ruff format --check src/ tests/
 ```
 
-Use an isolated data file while hacking:
-
-```bash
-TODO_TUI_DATA=/tmp/test-todos.json .venv/bin/python src/todo.py
-```
+Try changes against a throwaway database: `TODO_TUI_DB=/tmp/todo.db TODO_TUI_TRASH=/tmp/trash todo sync`.

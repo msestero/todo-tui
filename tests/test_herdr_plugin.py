@@ -1,96 +1,161 @@
-"""Tests for the herdr plugin entry point (src/herdr_plugin.py) with a fake herdr."""
+"""Tests for the herdr plugin wiring: the manifest and the `todo` CLI it runs."""
 
 from __future__ import annotations
 
+import json
+import tomllib
+from pathlib import Path
+
 import pytest
 
-import herdr_plugin
+import flows
 import launcher
+import todo
+
+REPO = Path(__file__).resolve().parent.parent
+MANIFEST = tomllib.loads((REPO / "herdr-plugin.toml").read_text())
 
 
-class FakeHerdr:
-    def __init__(self, *, workspaces=(), panes=(), foreground="/bin/bash"):
-        self.workspaces = list(workspaces)
-        self.panes = list(panes)
-        self.foreground = foreground
-        self.calls: list[tuple[str, ...]] = []
+# ---------------------------------------------------------------- manifest
 
-    def __call__(self, *args: str, timeout: float = 15) -> dict:
-        self.calls.append(args)
-        group, cmd = args[0], args[1]
-        if (group, cmd) == ("workspace", "list"):
-            return {"workspaces": self.workspaces}
-        if (group, cmd) == ("workspace", "create"):
-            return {"tab": {"tab_id": "w2:t1"}, "root_pane": {"pane_id": "w2:p1"}}
-        if (group, cmd) == ("pane", "list"):
-            return {"panes": self.panes}
-        if (group, cmd) == ("pane", "process-info"):
-            procs = [{"cmdline": self.foreground}]
-            return {"process_info": {"foreground_processes": procs}}
-        return {}
 
-    def ran(self, *prefix: str) -> list[tuple[str, ...]]:
-        return [c for c in self.calls if c[: len(prefix)] == prefix]
+def test_manifest_identity():
+    assert MANIFEST["id"] == "todo-tui"
+    assert MANIFEST["min_herdr_version"] == "0.9.5"
+
+
+def test_startup_and_events_run_todo_cli():
+    assert [s["command"] for s in MANIFEST["startup"]] == [["./todo", "startup"]]
+    assert MANIFEST["events"] == [
+        {"on": "pane.agent_status_changed", "command": ["./todo", "event"]}
+    ]
+
+
+def test_popup_panes_run_menu_and_add():
+    panes = {p["id"]: p for p in MANIFEST["panes"]}
+    assert set(panes) == {"menu", "add"}
+    for entry, pane in panes.items():
+        assert pane["placement"] == "popup"
+        assert pane["command"][-1].endswith(f'/todo" {entry}')
+
+
+def test_actions_open_their_popup_with_current_workspace():
+    actions = {a["id"]: a for a in MANIFEST["actions"]}
+    assert set(actions) == {"menu", "add", "open"}
+    for action_id, entry in (("menu", "menu"), ("add", "add"), ("open", "menu")):
+        script = actions[action_id]["command"][-1]
+        assert f"--entrypoint {entry}" in script
+        assert "TODO_TUI_WORKSPACE" in script
+        assert "$HERDR_BIN_PATH" in script
+
+
+def test_manifest_commands_point_at_existing_script():
+    assert (REPO / "todo").is_file()
+
+
+# ---------------------------------------------------------------- workspace detection
+
+
+def test_workspace_label_from_plugin_context():
+    env = {"HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"workspace_label": "Todo TUI"})}
+    assert todo.workspace_label(env) == "Todo TUI"
+
+
+def test_workspace_label_resolves_id_through_herdr(monkeypatch):
+    seen: list[tuple] = []
+
+    def fake(*args, **kwargs):
+        seen.append(args)
+        return {"workspace": {"label": "Main"}}
+
+    monkeypatch.setattr(launcher, "_herdr", fake)
+    assert todo.workspace_label({"TODO_TUI_WORKSPACE": "w3"}) == "Main"
+    assert seen == [("workspace", "get", "w3")]
+    assert todo.workspace_label({"HERDR_ACTIVE_WORKSPACE_ID": "w4"}) == "Main"
+    ctx = json.dumps({"workspace_id": "w5"})
+    assert todo.workspace_label({"HERDR_PLUGIN_CONTEXT_JSON": ctx}) == "Main"
+    assert seen[-1] == ("workspace", "get", "w5")
+
+
+def test_workspace_label_none_without_context_or_herdr(monkeypatch):
+    def boom(*args, **kwargs):
+        raise launcher.HerdrError("down")
+
+    monkeypatch.setattr(launcher, "_herdr", boom)
+    assert todo.workspace_label({}) is None
+    assert todo.workspace_label({"HERDR_PLUGIN_CONTEXT_JSON": "not json"}) is None
+    assert todo.workspace_label({"HERDR_WORKSPACE_ID": "w1"}) is None
+
+
+# ---------------------------------------------------------------- CLI
 
 
 @pytest.fixture
-def fake(monkeypatch):
-    def install(**kwargs) -> FakeHerdr:
-        f = FakeHerdr(**kwargs)
-        monkeypatch.setattr(launcher, "_herdr", f)
-        return f
-
-    return install
+def db(tmp_path, monkeypatch):
+    monkeypatch.setenv("TODO_TUI_DB", str(tmp_path / "todo.db"))
 
 
-TODOS = {"workspace_id": "w5", "label": "Todos"}
+def test_cli_rejects_unknown_command(db, capsys):
+    assert todo.main(["todo", "bogus"]) == 2
+    assert "usage" in capsys.readouterr().err
 
 
-def test_creates_focused_todos_workspace_running_the_list(fake):
-    f = fake()
-    assert herdr_plugin.ensure_todos_workspace("/repo/todo") == "created"
-    (create,) = f.ran("workspace", "create")
-    assert create[create.index("--label") + 1] == "Todos"
-    assert "--focus" in create
-    assert f.ran("tab", "rename") == [("tab", "rename", "w2:t1", "Todos")]
-    assert f.ran("pane", "run") == [("pane", "run", "w2:p1", "/repo/todo")]
+def test_cli_startup_prints_messages(db, monkeypatch, capsys):
+    monkeypatch.setattr(flows, "startup", lambda store: ["imported 2 todos"])
+    assert todo.main(["todo", "startup"]) == 0
+    assert "imported 2 todos" in capsys.readouterr().out
 
 
-def test_existing_workspace_with_list_running_is_only_focused(fake):
-    f = fake(
-        workspaces=[TODOS],
-        panes=[{"pane_id": "w5:p1"}],
-        foreground="/repo/.venv/bin/python /repo/src/todo.py",
-    )
-    assert herdr_plugin.ensure_todos_workspace("/repo/todo") == "focused"
-    assert not f.ran("pane", "run")
-    assert f.ran("workspace", "focus") == [("workspace", "focus", "w5")]
+@pytest.mark.parametrize("command", ["sync", "event"])
+def test_cli_sync_and_event(db, monkeypatch, command):
+    synced: list[object] = []
+    monkeypatch.setattr(flows, "sync_now", lambda store: synced.append(store))
+    assert todo.main(["todo", command]) == 0
+    assert len(synced) == 1
 
 
-def test_restarts_list_when_pane_is_back_at_shell(fake):
-    """herdr restores the workspace after a restart without the list's process,
-    and quitting the list also leaves a bare shell: start it again."""
-    f = fake(workspaces=[TODOS], panes=[{"pane_id": "w5:p1"}], foreground="/bin/bash")
-    assert herdr_plugin.ensure_todos_workspace("/repo/todo") == "started"
-    assert f.ran("pane", "run") == [("pane", "run", "w5:p1", "/repo/todo")]
-    assert f.ran("workspace", "focus") == [("workspace", "focus", "w5")]
+def test_cli_sync_failure_exit_code(db, monkeypatch, capsys):
+    def fail(store):
+        raise flows.SyncFailed("no server")
+
+    monkeypatch.setattr(flows, "sync_now", fail)
+    assert todo.main(["todo", "sync"]) == 1
+    assert "no server" in capsys.readouterr().err
 
 
-def test_main_rejects_unknown_command(capsys):
-    assert herdr_plugin.main(["herdr_plugin.py", "bogus"]) == 2
+@pytest.mark.parametrize("command", ["menu", "add"])
+def test_cli_menu_opens_popup_for_current_task(db, monkeypatch, command):
+    import popup
+
+    opened: list[tuple] = []
+
+    class FakeApp:
+        def __init__(self, store, main_id, *, start):
+            opened.append((main_id, start))
+
+        def run(self):
+            return None
+
+    monkeypatch.setattr(popup, "MenuApp", FakeApp)
+    monkeypatch.setattr(todo, "workspace_label", lambda env=None: "Main")
+    monkeypatch.setattr(flows, "current_main", lambda store, label: None)
+    assert todo.main(["todo", command]) == 0
+    assert opened == [(None, command)]
 
 
-def test_main_reports_herdr_errors(monkeypatch, capsys):
-    def boom(*a, **k):
-        raise launcher.HerdrError("connection refused")
+def test_cli_defaults_to_menu(db, monkeypatch):
+    import popup
 
-    monkeypatch.setattr(launcher, "_herdr", boom)
-    assert herdr_plugin.main(["herdr_plugin.py", "open"]) == 1
-    assert "connection refused" in capsys.readouterr().err
+    starts: list[str] = []
 
+    class FakeApp:
+        def __init__(self, store, main_id, *, start):
+            starts.append(start)
 
-def test_default_command_is_repo_todo_script():
-    from pathlib import Path
+        def run(self):
+            return None
 
-    path = Path(herdr_plugin.TODO_COMMAND)
-    assert path.name == "todo" and path.is_file()
+    monkeypatch.setattr(popup, "MenuApp", FakeApp)
+    monkeypatch.setattr(todo, "workspace_label", lambda env=None: None)
+    assert todo.main(["todo"]) == 0
+    assert starts == ["menu"]
