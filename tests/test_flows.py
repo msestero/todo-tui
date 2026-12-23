@@ -28,6 +28,9 @@ class FakeSessions(types.ModuleType):
     def in_trash(self, store, session_id):
         return session_id in self.trash
 
+    def transcript_exists(self, session_id):
+        return session_id not in getattr(self, "missing", set())
+
     def trash_session(
         self,
         store,
@@ -332,6 +335,16 @@ def test_open_running_task_just_switches(env):
     assert flows.open_session(env.store, main.id) == "switched"
     assert env.launcher.focused == [("w1", "w1:t5")]
     assert env.launcher.started == []
+
+
+def test_open_with_a_vanished_conversation_starts_a_new_session(env):
+    main = flows.add_main(env.store, "Main", session_id="s-gone")
+    env.sessions.missing = {"s-gone"}
+    flows.open_session(env.store, main.id)
+    new_sid = env.store.get(main.id).session_id
+    assert new_sid != "s-gone"
+    _, _, args = env.launcher.started[0]
+    assert args[:2] == ["--session-id", new_sid]
 
 
 def test_open_restores_trashed_session_first(env):

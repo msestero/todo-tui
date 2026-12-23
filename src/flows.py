@@ -235,7 +235,11 @@ def _session_args(store: Store, main: Task, task: Task) -> list[str]:
     if task.session_id:
         if sessions.in_trash(store, task.session_id):
             sessions.restore_session(store, task.session_id)
-        return launcher.claude_args(task.session_id, True, context_file)
+        if sessions.transcript_exists(task.session_id):
+            return launcher.claude_args(task.session_id, True, context_file)
+        # The conversation is gone (e.g. deleted by Claude Code's cleanup of
+        # old sessions, or never saved): `--resume` would fail, so start a
+        # new session for the task instead.
     session_id = str(uuid.uuid4())
     store.update_task(task.id, session_id=session_id)
     return launcher.claude_args(session_id, False, context_file)

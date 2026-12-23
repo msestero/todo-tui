@@ -142,3 +142,11 @@ def test_purge_respects_days_and_boundary(env):
     sessions.trash_session(store, SID, task_title="t", now="2026-12-01T00:00:00+00:00")
     assert sessions.purge_expired(store, now="2026-12-31T00:00:00+00:00") == []
     assert sessions.purge_expired(store, days=10, now="2026-12-31T00:00:00+00:00") == [SID]
+
+
+def test_transcript_exists_only_with_a_jsonl(env):
+    projects, _, _ = env
+    (projects / "-home-u-proj" / SID).mkdir(parents=True)  # a folder alone can't be resumed
+    assert not sessions.transcript_exists(SID)
+    _transcript(projects, "-home-u-proj")
+    assert sessions.transcript_exists(SID)

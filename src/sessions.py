@@ -65,6 +65,12 @@ def session_files(session_id: str) -> list[Path]:
     return found
 
 
+def transcript_exists(session_id: str) -> bool:
+    """Whether Claude still has this session's conversation (`<id>.jsonl` in
+    some project folder), so `claude --resume <id>` can find it."""
+    return any(p.suffix == ".jsonl" for p in session_files(session_id))
+
+
 def in_trash(store: Store, session_id: str) -> bool:
     return store.get_trash(session_id) is not None
 
