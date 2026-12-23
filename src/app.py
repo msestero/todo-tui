@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import subprocess
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import date
+from functools import partial
 from pathlib import Path
 
 from rich.table import Table
@@ -28,12 +29,44 @@ from week_view import WeekRow, WeekViewState, build_week_rows, week_of
 
 TODO_LIST_ROOT = Path.home() / "TodoList"
 
+# What to tell the user after launcher.open_row, by outcome: (message, severity).
+OPEN_MESSAGES = {
+    "switched": ("Switched to: {}", "information"),
+    "ready": ("Claude on: {}", "information"),
+    "waiting": ("Claude is waiting for an answer in: {}", "warning"),
+}
+
+# A finished row's herdr cleanup: (label for notifications, call that closes it).
+ClosePlan = tuple[str, Callable[[], str]]
+
+
+def herdr_target(parent: Todo, owner: Todo | Subtask) -> launcher.Target:
+    """Where a row lives in herdr: its parent's workspace, its own tab and agent."""
+    return launcher.Target(parent.text, owner.text, f"todo-{owner.id}")
+
+
+def plan_close(
+    parent: Todo, sub: Subtask | None, *, parent_just_done: bool, sub_just_done: bool
+) -> ClosePlan | None:
+    """What to close in herdr after a toggle, or None. A parent finishing closes
+    its whole workspace (subtask tabs included); a subtask finishing closes its
+    tab. Rows that never had a Claude session are skipped, so plain todos
+    never touch herdr."""
+    if parent_just_done:
+        had_session = parent.claude_session_id or any(s.claude_session_id for s in parent.subtasks)
+        if had_session:
+            return parent.text, partial(launcher.close_workspace, parent.text)
+        return None
+    if sub_just_done and sub is not None and sub.claude_session_id:
+        return sub.text, partial(launcher.close_row, herdr_target(parent, sub))
+    return None
+
 
 HELP_ENTRIES = [
     ("a", "Add a new todo (today only)"),
     ("s", "Add a subtask under the selected todo"),
     ("e", "Edit the selected todo or subtask"),
-    ("c", "Open Claude session for the selected row (tmux)"),
+    ("c", "Open Claude session for the selected row (herdr)"),
     ("space", "Toggle done on the selected row"),
     ("enter", "Hide/show subtasks (list) or pick week/day (sidebar)"),
     ("h", "Hide/show done subtasks for the selected parent"),
@@ -303,11 +336,21 @@ class TodoApp(App):
         row = self._selected_row()
         if row is None:
             return
+        parent_was_done = row.parent.done
+        sub_was_done = row.sub is not None and row.sub.done
         if row.sub is None:
             self._toggle_parent(row.parent)
         else:
             self._toggle_subtask(row.parent, row.sub)
         self._save_and_refresh()
+        self._close_finished(
+            plan_close(
+                row.parent,
+                row.sub,
+                parent_just_done=row.parent.done and not parent_was_done,
+                sub_just_done=row.sub is not None and row.sub.done and not sub_was_done,
+            )
+        )
 
     def _toggle_parent(self, todo: Todo) -> None:
         today = date.today().isoformat()
@@ -463,16 +506,9 @@ class TodoApp(App):
             resolved.append(str(path))
 
         owner = subtask or parent
-        window_name = owner.text
-        session_name = f"todo-{owner.id}"
 
-        # Reuse an existing tmux window/session for this row if it's still
-        # around — switching focus instead of spawning a duplicate.
-        if session_id is not None and self._switch_to_existing(window_name, session_name, owner):
-            return
-
-        # If this row doesn't yet have a session id, mint one and bind it to
-        # claude via --session-id. That way the id is known up front, no polling.
+        # First launch mints a session id and binds it to claude via
+        # --session-id, so the id is known up front. Later launches resume it.
         resume = session_id is not None
         if session_id is None:
             session_id = str(uuid.uuid4())
@@ -480,38 +516,43 @@ class TodoApp(App):
             self._save_and_refresh()
 
         try:
-            launcher.launch(
-                resolved,
-                session_id,
-                resume=resume,
-                window_name=window_name,
-                session_name=session_name,
-                initial_context=build_context(parent),
-            )
-        except (RuntimeError, subprocess.CalledProcessError) as e:
-            self.notify(f"Launch failed: {e}", severity="error")
+            context_file = launcher.write_context(owner.id, build_context(parent))
+        except OSError as e:
+            self.notify(f"Could not write Claude context: {e}", severity="error")
             return
-        self.notify(f"Claude on: {owner.text}")
+        args = launcher.claude_args(session_id, resume, context_file)
+        self.notify(f"Opening in herdr: {owner.text}")
+        # herdr calls can take seconds while Claude starts: keep the UI responsive.
+        self.run_worker(
+            partial(self._open_in_herdr, herdr_target(parent, owner), resolved, args),
+            thread=True,
+            group="herdr",
+        )
 
-    def _switch_to_existing(
-        self, window_name: str, session_name: str, owner: Todo | Subtask
-    ) -> bool:
-        """If there's already a tmux window (inside tmux) or session (outside
-        tmux) for this row, switch focus to it and return True. Otherwise
-        return False so the caller falls through to a fresh launch."""
-        if launcher.in_tmux():
-            wid = launcher.find_window(window_name)
-            if wid is None:
-                return False
-            launcher.select_window(wid)
-            self.notify(f"Switched to: {owner.text}")
-            return True
-        if not launcher.has_session(session_name):
-            return False
+    def _open_in_herdr(self, target: launcher.Target, folders: list[str], args: list[str]) -> None:
+        """Runs in a worker thread. Focus or build the row's herdr tab."""
         try:
-            launcher.attach_session(session_name)
-        except RuntimeError as e:
-            self.notify(f"Could not attach: {e}", severity="error")
-            return True
-        self.notify(f"Attached: {owner.text}")
-        return True
+            outcome = launcher.open_row(target, folders, args)
+        except (launcher.HerdrError, OSError) as e:
+            self.call_from_thread(self.notify, f"Launch failed: {e}", severity="error")
+            return
+        message, severity = OPEN_MESSAGES[outcome]
+        self.call_from_thread(self.notify, message.format(target.tab_label), severity=severity)
+
+    def _close_finished(self, plan: ClosePlan | None) -> None:
+        if plan is not None:
+            self.run_worker(partial(self._run_close, plan), thread=True, group="herdr")
+
+    def _run_close(self, plan: ClosePlan) -> None:
+        """Runs in a worker thread. Close a finished row's tab or workspace."""
+        label, close = plan
+        try:
+            outcome = close()
+        except launcher.HerdrError:
+            return  # herdr not running or nothing to close: checking off still worked.
+        if outcome == "closed":
+            self.call_from_thread(self.notify, f"Closed in herdr: {label}")
+        elif outcome == "busy":
+            self.call_from_thread(
+                self.notify, f"Left open, Claude is still busy: {label}", severity="warning"
+            )

@@ -43,7 +43,7 @@ UI-only changes that genuinely have no testable logic (pure CSS, label tweaks) d
 | `src/week_row_widget.py` | `WeekRowWidget` (sidebar `ListItem`) |
 | `src/claude_context.py` | `build_context` — renders todo+subtasks to markdown for claude |
 | `src/forms.py` | `TodoForm`, `SubtaskForm`, `NewFolderForm` — modal `ModalScreen`s |
-| `src/launcher.py` | `launch(folders, session_id, session_name)` — tmux pane layout |
+| `src/launcher.py` | `open_row`, `close_row`, `close_workspace` — herdr workspaces, tabs and agents |
 | `src/app.py` | `TodoApp` |
 | `src/todo.py` | Entry point |
 
@@ -61,14 +61,19 @@ The footer is bare — only `? Help` is shown. Pressing `?` opens `HelpScreen` (
 
 ## Claude integration
 
-Pressing `c` on a row opens a tmux layout — left pane runs `claude`, right column has one shell per folder stacked vertically.
+Pressing `c` on a row opens it in [herdr](https://herdr.dev) (an agent-aware terminal multiplexer; tmux support was removed). Left pane runs `claude`, right column has one shell per folder stacked vertically.
 
+- **Layout.** One herdr workspace per parent todo, labelled with the parent's text. The parent's own session and each subtask's session are tabs inside it, labelled with the row's text. `app.herdr_target(parent, owner)` builds the `launcher.Target` for a row.
 - **Folder resolution.** A subtask inherits the parent's folders if its own `folders` list is empty; the session id is always the row's own. If neither parent nor subtask has any folders, a `NewFolderForm` modal asks for a name, creates `~/TodoList/<name>`, attaches it to the **parent** (since subtasks inherit), saves, and continues to launch.
 - **Session ids are pre-bound.** First `c` on a row generates a fresh uuid, saves it to the row, and passes it to claude via `--session-id <uuid>`. Subsequent `c` resumes via `--resume <uuid>`. No filesystem polling, no manual paste-back.
-- **Reuse over respawn.** If the row already has a session id, before launching anything new we look for the live tmux artifact: inside tmux we `find_window(text)` and `select-window` if it's there; outside tmux we `has-session todo-<id>` and `attach`. Only when there's no existing window/session do we fall through to a fresh `launcher.launch`. Note: a reused window keeps the original system-prompt context — checking off more subtasks won't re-inject until the window is closed and `c` is pressed again.
-- **tmux behavior.** Inside tmux, opens a new window. Window title is the todo/subtask text; session name (when spawned outside tmux) is `todo-<id>`. Outside tmux, creates a detached session and spawns a terminal (`$TERMINAL` if set, otherwise tries alacritty/kitty/wezterm/foot/ghostty/gnome-terminal/konsole/xterm) attached to it.
+- **Agents are named `todo-<row id>`.** Claude is started with `herdr agent start todo-<id> --kind claude --pane <pane> -- <claude args>`. herdr reserves the name while Claude runs and frees it on exit, so `herdr agent get todo-<id>` is the lookup for "is this row live, and in which tab". This works even when two rows share the same text.
+- **Reuse over respawn.** If the row's agent is live, `c` focuses its workspace and tab instead of building a new one. A reused session keeps the context it started with until Claude is restarted.
+- **Close on done.** Checking off a subtask closes its tab; a parent becoming done (directly, or by its last subtask) closes its whole workspace. `app.plan_close` decides; rows that never had a session never touch herdr. A tab or workspace where any Claude is `working` or `blocked` is left open with a warning, so checking a box never kills work in progress. Unchecking does not reopen anything.
+- **herdr calls run in worker threads** (`run_worker(thread=True)`), since `agent start` waits up to 30s for Claude to be ready. Results reach the UI via `call_from_thread(self.notify, ...)`. A start that stops at a Claude question (e.g. "Trust this folder?") comes back as `agent_not_ready` and is reported as "waiting", not as a failure.
+- **herdr not running.** `launcher.ensure_server` opens a terminal running `herdr` (`$TERMINAL` if set, otherwise tries alacritty/kitty/wezterm/foot/ghostty/gnome-terminal/konsole/xterm) and waits for it.
+- **herdr error replies arrive on stderr** as JSON with a `code`; `launcher._parse_reply` reads both streams. Callers branch on codes like `agent_not_found` and `agent_not_ready`.
 - **Folder paths** are `expanduser()`-resolved before launch; if a folder no longer exists, the launch aborts with a notification (it does *not* auto-recreate).
-- **Subtask context on every launch.** On every `c` (both first launch and resume), the parent todo + its subtasks are rendered to markdown by `claude_context.build_context` and passed to claude via `--append-system-prompt`. Re-injecting on each launch reflects the live state of the todo (e.g. newly-checked subtasks) rather than freezing it at first launch.
+- **Subtask context on every launch.** On every `c` (both first launch and resume), the parent todo + its subtasks are rendered to markdown by `claude_context.build_context`, written to `~/.cache/todo-tui/context/<row id>.md` (`launcher.write_context`), and passed to claude via `--append-system-prompt-file`. It must be a file: herdr refuses agent arguments that contain line breaks. Re-injecting on each launch reflects the live state of the todo (e.g. newly-checked subtasks) rather than freezing it at first launch.
 - **Answering "what are the subtasks?" — read the system prompt, not the JSON.** When the user (in a session launched via `c`) asks about the current todo's subtasks or their done state, the answer is already in your system prompt as a `# Task: …` / `## Subtasks` block. Read it from there. Do **not** shell out to `cat ~/.config/todo-tui/todos.json` — that defeats the whole point of the injection. The JSON is only the right source if the user asks about *other* todos in the day or explicitly says to re-check the file.
 
 ## Behaviors worth knowing before editing

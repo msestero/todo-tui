@@ -1,23 +1,40 @@
-"""Spawn a tmux window/session with Claude on the left and one shell per folder
-stacked vertically on the right.
+"""Open todo rows as Claude sessions in herdr (https://herdr.dev).
+
+Layout: one herdr workspace per parent todo (labelled with the parent's text),
+one tab per row inside it (the parent's own session and each subtask's). Each
+tab has `claude` on the left and one shell per folder stacked on the right.
+
+Every row's Claude runs as a herdr agent named `todo-<row id>`. herdr keeps that
+name reserved while Claude runs and frees it when Claude exits, so `agent get`
+is a reliable "is this row's session live, and where?" lookup even when two
+todos share the same text.
 
 Public surface:
-- `launch(...)` — create a fresh window/session for a todo.
-- `find_window(name)` — look up a window in the current tmux session.
-- `has_session(name)` — check if a detached session exists.
-- `select_window(target)` / `attach_session(name)` — switch focus to an existing one.
-- `in_tmux()` — are we already inside a tmux session?
+- `Target` - where a row lives in herdr (workspace label, tab label, agent name).
+- `open_row(target, folders, claude_args)` - focus the row's live tab, or build
+  a new one and start Claude in it.
+- `close_row(target)` / `close_workspace(label)` - tidy up finished work, unless
+  Claude is still busy there.
+- `claude_args(...)` / `write_context(...)` - build what Claude is started with.
 
-The reuse-existing-window flow (pending feature) is `find_window` / `has_session`
-+ `select_window` / `attach_session`; the fresh-launch flow is `launch`.
+All herdr calls go through `_herdr`, which tests replace with a fake.
 """
 
 from __future__ import annotations
 
+import json
 import os
-import shlex
 import shutil
 import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+# Statuses where closing the tab would throw away work or an unanswered question.
+BUSY_STATUSES = frozenset({"working", "blocked"})
+
+# How long `agent start` may wait for Claude to be ready (herdr's own default).
+AGENT_START_TIMEOUT_MS = 30_000
 
 _TERMINAL_CANDIDATES = [
     "alacritty",
@@ -31,161 +48,249 @@ _TERMINAL_CANDIDATES = [
 ]
 
 
-# ---------------------------------------------------------------- low-level tmux
+class HerdrError(RuntimeError):
+    """A herdr command failed. `code` is herdr's error code when it gave one."""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
-def _tmux(*args: str, capture: bool = False, check: bool = True) -> str:
-    """Run `tmux <args>`. Returns captured stdout when `capture=True`, else ''."""
-    result = subprocess.run(
-        ["tmux", *args],
-        capture_output=capture,
-        text=True,
-        check=check,
-    )
-    return result.stdout.strip() if capture else ""
+@dataclass(frozen=True)
+class Target:
+    workspace_label: str
+    tab_label: str
+    agent_name: str
 
 
-def in_tmux() -> bool:
-    return bool(os.environ.get("TMUX"))
+@dataclass(frozen=True)
+class LiveAgent:
+    status: str
+    workspace_id: str
+    tab_id: str
 
 
-def find_window(window_name: str) -> str | None:
-    """Window id (`@N`) for a window named `window_name` in the current tmux
-    session, or None. Returns None if not inside tmux."""
-    if not in_tmux():
-        return None
+# ---------------------------------------------------------------- low-level herdr
+
+
+def _herdr(*args: str, timeout: float = 15) -> dict:
+    """Run `herdr <args>` and return the `result` object of its JSON reply."""
     try:
-        listing = _tmux("list-windows", "-F", "#{window_name}\t#{window_id}", capture=True)
-    except subprocess.CalledProcessError:
-        return None
-    for line in listing.splitlines():
-        name, _, wid = line.partition("\t")
-        if name == window_name:
-            return wid
+        proc = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError as e:
+        raise HerdrError("herdr is not installed (expected it on PATH)") from e
+    except subprocess.TimeoutExpired as e:
+        raise HerdrError(f"herdr {args[0]} {args[1]} timed out") from e
+    return _parse_reply(proc.stdout, proc.stderr, proc.returncode)
+
+
+def _parse_reply(stdout: str, stderr: str, returncode: int) -> dict:
+    """herdr prints successful replies on stdout and error replies on stderr,
+    both as one JSON object."""
+    reply = None
+    for stream in (stdout, stderr):
+        try:
+            reply = json.loads(stream)
+            break
+        except json.JSONDecodeError:
+            continue
+    if not isinstance(reply, dict):
+        detail = (stderr or stdout).strip() or f"exit code {returncode}"
+        raise HerdrError(f"herdr failed: {detail}")
+    if "error" in reply:
+        err = reply["error"]
+        raise HerdrError(err.get("message", "unknown herdr error"), err.get("code"))
+    return reply.get("result", {})
+
+
+# ---------------------------------------------------------------- lookups
+
+
+def server_running() -> bool:
+    try:
+        _herdr("workspace", "list")
+    except HerdrError:
+        return False
+    return True
+
+
+def find_workspace(label: str) -> str | None:
+    for ws in _herdr("workspace", "list").get("workspaces", []):
+        if ws.get("label") == label:
+            return ws["workspace_id"]
     return None
 
 
-def has_session(session_name: str) -> bool:
-    """True iff a detached tmux session with this exact name exists."""
-    return (
-        subprocess.run(
-            ["tmux", "has-session", "-t", f"={session_name}"],
-            capture_output=True,
-        ).returncode
-        == 0
-    )
+def find_tab(workspace_id: str, label: str) -> str | None:
+    for tab in _herdr("tab", "list", "--workspace", workspace_id).get("tabs", []):
+        if tab.get("label") == label:
+            return tab["tab_id"]
+    return None
 
 
-def select_window(target: str) -> None:
-    """Switch focus to an existing window (id or `session:window`)."""
-    _tmux("select-window", "-t", target)
+def find_agent(name: str) -> LiveAgent | None:
+    try:
+        agent = _herdr("agent", "get", name)["agent"]
+    except HerdrError as e:
+        if e.code == "agent_not_found":
+            return None
+        raise
+    return LiveAgent(agent["agent_status"], agent["workspace_id"], agent["tab_id"])
 
 
-def attach_session(session_name: str) -> None:
-    """Spawn a terminal emulator attached to `session_name`. Use outside tmux."""
-    _spawn_attach_terminal(session_name)
+def agents_in_workspace(workspace_id: str) -> list[dict]:
+    agents = _herdr("agent", "list").get("agents", [])
+    return [a for a in agents if a.get("workspace_id") == workspace_id]
 
 
-# ---------------------------------------------------------------- public: launch
+def focus(workspace_id: str, tab_id: str) -> None:
+    _herdr("workspace", "focus", workspace_id)
+    _herdr("tab", "focus", tab_id)
 
 
-def launch(
-    folders: list[str],
-    claude_session_id: str,
-    resume: bool,
-    window_name: str,
-    session_name: str,
-    initial_context: str | None = None,
-) -> None:
-    """Open a fresh tmux window/session for this task.
+# ---------------------------------------------------------------- open
 
-    Layout: left pane runs `claude` (`--resume <id>` if `resume`, else
-    `--session-id <id>`); the right column has one shell per folder.
 
-    `initial_context`, when set, is appended to claude's system prompt so the
-    task/subtask info is available throughout the session without consuming a
-    user turn. Passed on every launch (fresh and resume) since
-    `--append-system-prompt` is per-invocation — re-injecting reflects the
-    live state of the todo rather than freezing it at first launch.
+def open_row(target: Target, folders: list[str], claude_args: list[str]) -> str:
+    """Show this row's Claude session in herdr. Returns what happened:
 
-    Inside tmux: creates a new window in the current session.
-    Outside tmux: creates a detached session named `session_name` and spawns a
-    terminal attached to it.
+    - "switched": Claude was already running for this row; its tab is focused.
+    - "ready": a new tab was built and Claude is ready for input.
+    - "waiting": a new tab was built, but Claude stopped at a startup question
+      (e.g. "Trust this folder?") that needs an answer in the tab.
     """
     if not folders:
-        raise ValueError("launch requires at least one folder")
+        raise ValueError("open_row requires at least one folder")
+    ensure_server()
 
-    primary = folders[0]
-    claude_cmd = _build_claude_cmd(claude_session_id, resume, initial_context)
+    live = find_agent(target.agent_name)
+    if live is not None:
+        focus(live.workspace_id, live.tab_id)
+        return "switched"
 
-    if in_tmux():
-        target = _create_window_here(window_name, primary, claude_cmd)
-    else:
-        target = _create_detached_session(session_name, window_name, primary, claude_cmd)
-
-    _stack_folder_panes(target, primary, folders[1:])
-    _apply_main_vertical_layout(target)
-
-    if not in_tmux():
-        _spawn_attach_terminal(session_name)
+    claude_pane = _create_tab(target, folders[0])
+    _stack_folder_panes(claude_pane, folders)
+    return _start_claude(target.agent_name, claude_pane, claude_args)
 
 
-# ---------------------------------------------------------------- launch helpers
-
-
-def _build_claude_cmd(session_id: str, resume: bool, initial_context: str | None = None) -> str:
-    flag = "--resume" if resume else "--session-id"
-    parts = ["claude", flag, shlex.quote(session_id)]
-    if initial_context:
-        parts += ["--append-system-prompt", shlex.quote(initial_context)]
-    cmd = " ".join(parts)
-    # Keep the pane open after claude exits so the user can read its output.
-    return f"{{ {cmd}; }}; exec ${{SHELL:-bash}}"
-
-
-def _create_window_here(name: str, cwd: str, cmd: str) -> str:
-    """Create a window in the current tmux session. Returns its id (`@N`)."""
-    return _tmux(
-        "new-window", "-n", name, "-c", cwd,
-        "-P", "-F", "#{window_id}",
-        "bash", "-c", cmd,
-        capture=True,
+def _create_tab(target: Target, cwd: str) -> str:
+    """Create the row's tab (and the parent's workspace if needed), focused.
+    Returns the id of the tab's first pane, where Claude will run."""
+    workspace_id = find_workspace(target.workspace_label)
+    if workspace_id is None:
+        created = _herdr(
+            "workspace", "create", "--cwd", cwd,
+            "--label", target.workspace_label, "--focus",
+        )  # fmt: skip
+        tab_id = created["tab"]["tab_id"]
+        if created["tab"].get("label") != target.tab_label:
+            _herdr("tab", "rename", tab_id, target.tab_label)
+        return created["root_pane"]["pane_id"]
+    created = _herdr(
+        "tab", "create", "--workspace", workspace_id, "--cwd", cwd,
+        "--label", target.tab_label, "--focus",
     )  # fmt: skip
+    return created["root_pane"]["pane_id"]
 
 
-def _create_detached_session(session: str, window_name: str, cwd: str, cmd: str) -> str:
-    """Create a detached session with one window. Returns `session:0`."""
-    _tmux(
-        "new-session", "-d", "-s", session, "-n", window_name, "-c", cwd,
-        "bash", "-c", cmd,
-    )  # fmt: skip
-    return f"{session}:0"
+def _stack_folder_panes(claude_pane: str, folders: list[str]) -> None:
+    """Right column: a shell in the first folder, then one per extra folder below."""
+    anchor = _split(claude_pane, "right", folders[0], ratio="0.5")
+    for folder in folders[1:]:
+        anchor = _split(anchor, "down", folder)
 
 
-def _stack_folder_panes(window_target: str, primary: str, extras: list[str]) -> None:
-    """Split off a right pane in `primary`, then stack `extras` vertically below."""
-    anchor = _split_pane(window_target, "-h", primary)
-    for folder in extras:
-        anchor = _split_pane(anchor, "-v", folder)
+def _split(pane: str, direction: str, cwd: str, ratio: str | None = None) -> str:
+    args = ["pane", "split", pane, "--direction", direction, "--cwd", cwd, "--no-focus"]
+    if ratio is not None:
+        args += ["--ratio", ratio]
+    return _herdr(*args)["pane"]["pane_id"]
 
 
-def _split_pane(target: str, orientation: str, cwd: str) -> str:
-    """Split `target` (window or pane id) and return the new pane's id."""
-    return _tmux(
-        "split-window", orientation, "-t", target, "-c", cwd,
-        "-P", "-F", "#{pane_id}",
-        capture=True,
-    )  # fmt: skip
+def _start_claude(agent_name: str, pane: str, claude_args: list[str]) -> str:
+    try:
+        _herdr(
+            "agent", "start", agent_name, "--kind", "claude", "--pane", pane,
+            "--timeout", str(AGENT_START_TIMEOUT_MS), "--", *claude_args,
+            timeout=AGENT_START_TIMEOUT_MS / 1000 + 10,
+        )  # fmt: skip
+    except HerdrError as e:
+        if e.code == "agent_not_ready":
+            return "waiting"
+        raise
+    return "ready"
 
 
-def _apply_main_vertical_layout(window_target: str) -> None:
-    """Claude takes the main (left) pane at 50%; right column shares evenly."""
-    _tmux("set-window-option", "-t", window_target, "main-pane-width", "50%", check=False)
-    _tmux("select-layout", "-t", window_target, "main-vertical", check=False)
-    _tmux("select-pane", "-t", f"{window_target}.0", check=False)
+def claude_args(session_id: str, resume: bool, context_file: Path | None = None) -> list[str]:
+    """Arguments for `claude` (after herdr's `--`). The context goes in a file
+    because herdr refuses arguments that contain line breaks."""
+    args = ["--resume" if resume else "--session-id", session_id]
+    if context_file is not None:
+        args += ["--append-system-prompt-file", str(context_file)]
+    return args
 
 
-# ---------------------------------------------------------------- terminal spawn
+def context_dir() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "todo-tui" / "context"
+
+
+def write_context(row_id: str, text: str) -> Path:
+    """Write a row's Claude context to its own file, replacing any older one."""
+    path = context_dir() / f"{row_id}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+# ---------------------------------------------------------------- close
+
+
+def close_row(target: Target) -> str:
+    """Close a finished row's tab. Returns "closed", "busy" (Claude is still
+    working or waiting on a question, so the tab stays), or "absent"."""
+    live = find_agent(target.agent_name)
+    if live is not None:
+        if live.status in BUSY_STATUSES:
+            return "busy"
+        _herdr("tab", "close", live.tab_id)
+        return "closed"
+    workspace_id = find_workspace(target.workspace_label)
+    if workspace_id is None:
+        return "absent"
+    tab_id = find_tab(workspace_id, target.tab_label)
+    if tab_id is None:
+        return "absent"
+    _herdr("tab", "close", tab_id)
+    return "closed"
+
+
+def close_workspace(label: str) -> str:
+    """Close a finished parent's workspace, unless any Claude in it is busy.
+    Returns "closed", "busy" or "absent"."""
+    workspace_id = find_workspace(label)
+    if workspace_id is None:
+        return "absent"
+    if any(a.get("agent_status") in BUSY_STATUSES for a in agents_in_workspace(workspace_id)):
+        return "busy"
+    _herdr("workspace", "close", workspace_id)
+    return "closed"
+
+
+# ---------------------------------------------------------------- server / terminal
+
+
+def ensure_server(wait_seconds: float = 8.0) -> None:
+    """If herdr isn't running, open a terminal running it and wait for it."""
+    if server_running():
+        return
+    _spawn_terminal(["herdr"])
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        if server_running():
+            return
+    raise HerdrError("herdr did not start; open it with `herdr` and try again")
 
 
 def _find_terminal() -> str | None:
@@ -198,12 +303,9 @@ def _find_terminal() -> str | None:
     return None
 
 
-def _spawn_attach_terminal(session_name: str) -> None:
+def _spawn_terminal(command: list[str]) -> None:
     term = _find_terminal()
     if term is None:
-        raise RuntimeError("No terminal emulator found. Set $TERMINAL.")
-    if os.path.basename(term) == "gnome-terminal":
-        argv = [term, "--", "tmux", "attach", "-t", session_name]
-    else:
-        argv = [term, "-e", "tmux", "attach", "-t", session_name]
-    subprocess.Popen(argv, start_new_session=True)
+        raise HerdrError("No terminal emulator found. Set $TERMINAL.")
+    flag = "--" if os.path.basename(term) == "gnome-terminal" else "-e"
+    subprocess.Popen([term, flag, *command], start_new_session=True)
