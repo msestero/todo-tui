@@ -46,6 +46,28 @@ The left-side sidebar lists every week that has todos (oldest at the top). `ente
 
 Inside the add/edit form: `up`/`down` to move between fields, `enter` saves, `esc` cancels.
 
+## herdr plugin
+
+todo-tui is also a [herdr plugin](https://herdr.dev/tui/docs/plugins/) (`herdr-plugin.toml`). Link it once:
+
+```bash
+herdr plugin link ~/Projects/todo-tui
+```
+
+When herdr starts, the plugin opens a **Todos** workspace running the list. Its "Open todo list" action (`todo-tui.open`) jumps back there from anywhere, and restarts the list if it was quit. Bind it and hide herdr's own sidebar in `~/.config/herdr/config.toml`:
+
+```toml
+[ui]
+sidebar_start_collapsed = true
+sidebar_collapsed_mode = "hidden"
+
+[[keys.command]]
+key = "prefix+t"
+type = "plugin_action"
+command = "todo-tui.open"
+description = "open todo list"
+```
+
 ## Claude integration
 
 Requires [herdr](https://herdr.dev) on `PATH`. If it isn't running, `c` opens a terminal running it first.

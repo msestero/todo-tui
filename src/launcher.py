@@ -75,18 +75,28 @@ class LiveAgent:
 
 def _herdr(*args: str, timeout: float = 15) -> dict:
     """Run `herdr <args>` and return the `result` object of its JSON reply."""
+    binary = herdr_binary()
     try:
-        proc = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError as e:
-        raise HerdrError("herdr is not installed (expected it on PATH)") from e
+        raise HerdrError(f"herdr not found (tried {binary!r})") from e
     except subprocess.TimeoutExpired as e:
         raise HerdrError(f"herdr {args[0]} {args[1]} timed out") from e
     return _parse_reply(proc.stdout, proc.stderr, proc.returncode)
 
 
+def herdr_binary() -> str:
+    """herdr passes its own path to plugin commands as HERDR_BIN_PATH; herdr's
+    environment may not have ~/.local/bin on PATH, so prefer that."""
+    return os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr") or "herdr"
+
+
 def _parse_reply(stdout: str, stderr: str, returncode: int) -> dict:
     """herdr prints successful replies on stdout and error replies on stderr,
-    both as one JSON object."""
+    both as one JSON object. Some commands (e.g. `pane run`) print nothing on
+    success."""
+    if returncode == 0 and not stdout.strip() and not stderr.strip():
+        return {}
     reply = None
     for stream in (stdout, stderr):
         try:

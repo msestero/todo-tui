@@ -44,6 +44,7 @@ UI-only changes that genuinely have no testable logic (pure CSS, label tweaks) d
 | `src/claude_context.py` | `build_context` — renders todo+subtasks to markdown for claude |
 | `src/forms.py` | `TodoForm`, `SubtaskForm`, `NewFolderForm` — modal `ModalScreen`s |
 | `src/launcher.py` | `open_row`, `close_row`, `close_workspace` — herdr workspaces, tabs and agents |
+| `src/herdr_plugin.py` | herdr plugin entry: `startup` / `open` keep the list running in the Todos workspace |
 | `src/app.py` | `TodoApp` |
 | `src/todo.py` | Entry point |
 
@@ -75,6 +76,10 @@ Pressing `c` on a row opens it in [herdr](https://herdr.dev) (an agent-aware ter
 - **Folder paths** are `expanduser()`-resolved before launch; if a folder no longer exists, the launch aborts with a notification (it does *not* auto-recreate).
 - **Subtask context on every launch.** On every `c` (both first launch and resume), the parent todo + its subtasks are rendered to markdown by `claude_context.build_context`, written to `~/.cache/todo-tui/context/<row id>.md` (`launcher.write_context`), and passed to claude via `--append-system-prompt-file`. It must be a file: herdr refuses agent arguments that contain line breaks. Re-injecting on each launch reflects the live state of the todo (e.g. newly-checked subtasks) rather than freezing it at first launch.
 - **Answering "what are the subtasks?" — read the system prompt, not the JSON.** When the user (in a session launched via `c`) asks about the current todo's subtasks or their done state, the answer is already in your system prompt as a `# Task: …` / `## Subtasks` block. Read it from there. Do **not** shell out to `cat ~/.config/todo-tui/todos.json` — that defeats the whole point of the injection. The JSON is only the right source if the user asks about *other* todos in the day or explicitly says to re-check the file.
+
+## herdr plugin
+
+`herdr-plugin.toml` makes the repo a local herdr plugin (`herdr plugin link ~/Projects/todo-tui`; manifest edits need `herdr plugin link` again, code edits are live). Both the `[[startup]]` hook and the `open` action run `src/herdr_plugin.py`, which finds or creates the workspace labelled `Todos`, starts `./todo` in its first pane if that pane is at a bare shell, and focuses it. Plugin commands run with herdr's environment, whose `PATH` may lack `~/.local/bin`, so `launcher.herdr_binary()` prefers `HERDR_BIN_PATH`. Failures show up in `herdr plugin log list`. Some herdr commands (e.g. `pane run`) print nothing on success; `_parse_reply` treats that as `{}`.
 
 ## Behaviors worth knowing before editing
 

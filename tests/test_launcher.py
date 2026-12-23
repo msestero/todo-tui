@@ -103,9 +103,41 @@ def test_parse_reply_reads_error_json_from_stderr():
     assert err.value.code == "agent_not_found"
 
 
+def test_parse_reply_accepts_silent_success():
+    """Regression: `herdr pane run` succeeds with no output at all."""
+    assert launcher._parse_reply("", "", 0) == {}
+
+
 def test_parse_reply_raises_on_non_json_output():
     with pytest.raises(HerdrError, match="socket missing"):
         launcher._parse_reply("", "socket missing", 1)
+
+
+def test_herdr_binary_prefers_path_herdr_gives_plugins(monkeypatch):
+    """Regression: plugin commands run with herdr's environment, whose PATH may
+    lack ~/.local/bin, so `herdr` alone was not found."""
+    monkeypatch.setenv("HERDR_BIN_PATH", "/opt/herdr/bin/herdr")
+    assert launcher.herdr_binary() == "/opt/herdr/bin/herdr"
+
+
+def test_herdr_runs_the_resolved_binary(monkeypatch):
+    """The command _herdr actually runs must be herdr_binary(), not a bare name."""
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(argv)
+        return launcher.subprocess.CompletedProcess(argv, 0, '{"result": {}}', "")
+
+    monkeypatch.setenv("HERDR_BIN_PATH", "/opt/herdr/bin/herdr")
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+    launcher._herdr("workspace", "list")
+    assert seen == [["/opt/herdr/bin/herdr", "workspace", "list"]]
+
+
+def test_herdr_binary_falls_back_to_path(monkeypatch):
+    monkeypatch.delenv("HERDR_BIN_PATH", raising=False)
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: f"/usr/bin/{name}")
+    assert launcher.herdr_binary() == "/usr/bin/herdr"
 
 
 # ---------------------------------------------------------------- claude args / context

@@ -1,0 +1,16 @@
+id = "todo-tui"
+name = "Todo TUI"
+version = "0.2.0"
+min_herdr_version = "0.9.5"
+description = "A todo list where every task runs its own Claude session"
+platforms = ["linux"]
+
+# Open the todo list in its own workspace when herdr starts.
+[[startup]]
+command = [".venv/bin/python", "src/herdr_plugin.py", "startup"]
+
+# Jump back to the todo list from anywhere (bound in herdr's config.toml).
+[[actions]]
+id = "open"
+title = "Open todo list"
+command = [".venv/bin/python", "src/herdr_plugin.py", "open"]
