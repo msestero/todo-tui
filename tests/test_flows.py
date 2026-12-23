@@ -237,6 +237,26 @@ def test_open_sub_resumes_in_parent_workspace_with_goal(env):
     assert ("sync_task", "Main") in env.sync.calls
 
 
+def test_prepare_session_gives_claude_command_in_main_folder(env):
+    main = flows.add_main(env.store, "Main")
+    sub = flows.add_sub(env.store, main.id, "Part")
+    launch = flows.prepare_session(env.store, sub.id)
+    sid = env.store.get(sub.id).session_id
+    assert launch.cwd == str(env.sync.folder)
+    assert launch.argv[:3] == ["claude", "--session-id", sid]
+    assert launch.argv[-2:] == ["--append-system-prompt-file", f"/ctx/{sub.id}.md"]
+    assert env.context.built == [("Main", "Part")]
+    assert env.launcher.opened == []  # no herdr tab: the popup runs the command
+
+
+def test_prepare_session_resumes_and_restores_from_trash(env):
+    main = flows.add_main(env.store, "Main", session_id="s-main")
+    env.sessions.trash["s-main"] = {}
+    launch = flows.prepare_session(env.store, main.id)
+    assert launch.argv[1:3] == ["--resume", "s-main"]
+    assert env.sessions.restored == ["s-main"]
+
+
 def test_open_restores_trashed_session_first(env):
     main = flows.add_main(env.store, "Main")
     sub = flows.add_sub(env.store, main.id, "Part", session_id="s-part")

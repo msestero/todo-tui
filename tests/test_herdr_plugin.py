@@ -33,7 +33,7 @@ def test_startup_and_events_run_todo_cli():
 
 def test_popup_panes_run_menu_and_add():
     panes = {p["id"]: p for p in MANIFEST["panes"]}
-    assert set(panes) == {"menu", "add"}
+    assert set(panes) == {"menu", "add", "session"}
     for entry, pane in panes.items():
         assert pane["placement"] == "popup"
         assert pane["command"][-1].endswith(f'/todo" {entry}')
@@ -159,3 +159,61 @@ def test_cli_defaults_to_menu(db, monkeypatch):
     monkeypatch.setattr(todo, "workspace_label", lambda env=None: None)
     assert todo.main(["todo"]) == 0
     assert starts == ["menu"]
+
+
+def test_manifest_has_session_popup_pane():
+    import tomllib
+    from pathlib import Path
+
+    manifest = tomllib.loads(
+        (Path(__file__).resolve().parent.parent / "herdr-plugin.toml").read_text()
+    )
+    pane = next(p for p in manifest["panes"] if p["id"] == "session")
+    assert pane["placement"] == "popup"
+    assert pane["command"][-1].endswith('todo" session')
+
+
+def test_session_command_execs_claude_in_task_folder(monkeypatch, tmp_path):
+    import flows
+    import todo
+
+    monkeypatch.setattr(
+        flows,
+        "prepare_session",
+        lambda store, task_id: flows.SessionLaunch(str(tmp_path), ["claude", "--resume", "s1"]),
+    )
+    seen = {}
+
+    class FakeStore:
+        def close(self):
+            seen["closed"] = True
+
+    code = todo.run_session(
+        FakeStore(),
+        "t1",
+        execvp=lambda f, argv: seen.update(exec=argv),
+        chdir=lambda d: seen.update(cwd=d),
+    )
+    assert code == 0
+    assert seen == {"closed": True, "cwd": str(tmp_path), "exec": ["claude", "--resume", "s1"]}
+
+
+def test_session_command_reports_errors_without_exec(monkeypatch, capsys):
+    import flows
+    import todo
+
+    def boom(store, task_id):
+        raise ValueError("no such task")
+
+    monkeypatch.setattr(flows, "prepare_session", boom)
+    execs = []
+    assert todo.run_session(object(), "t1", execvp=lambda *a: execs.append(a)) == 1
+    assert execs == []
+    assert "no such task" in capsys.readouterr().err
+
+
+def test_session_command_needs_a_task_id(monkeypatch, capsys):
+    import todo
+
+    monkeypatch.delenv("TODO_TUI_TASK", raising=False)
+    assert todo.main(["todo", "session"]) == 2

@@ -13,7 +13,7 @@ import pytest
 import flows
 import launcher
 from db import Store
-from popup import MenuApp, TaskForm, _sub_label
+from popup import MenuApp, TaskForm, TaskRow, row_meta
 
 
 def sync(fn):
@@ -46,7 +46,9 @@ def calls(monkeypatch):
 
         return fn
 
-    monkeypatch.setattr(flows, "open_session", record("open", "ready"))
+    monkeypatch.setattr(
+        launcher, "open_session_popup", lambda task_id: seen.append(("open", task_id))
+    )
     monkeypatch.setattr(
         flows, "complete", record("complete", flows.CompleteResult("Done: x", True))
     )
@@ -54,36 +56,54 @@ def calls(monkeypatch):
     return seen
 
 
-def _labels(app: MenuApp) -> list[str]:
-    return [str(item.query_one("Label").render()) for item in app.query("ListItem")]
+def _rows(app: MenuApp) -> list[tuple[str, str, set[str]]]:
+    """(title, right-hand status, row classes) for every picker row."""
+    out = []
+    for row in app.query(TaskRow):
+        title, meta = (str(label.render()) for label in row.query("Label"))
+        out.append((title, meta, set(row.classes)))
+    return out
 
 
 @sync
-async def test_menu_shows_current_task_and_subtasks(store):
-    main = store.add_task("Main")
+async def test_picker_lists_every_todo_with_indented_subtasks_and_no_checkboxes(store):
+    main = store.add_task("Main", session_id="s-main")
     store.add_task("Part", parent_id=main.id)
     done = store.add_task("Finished", parent_id=main.id)
     store.set_done(done.id, True)
     store.add_task("Other main")
-    app = MenuApp(store, main.id)
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        assert [t.title for t in app.rows] == ["Main", "Part", "Finished"]
-        labels = _labels(app)
-        assert labels[0].startswith("● Main") and "1/2" in labels[0]
-        assert labels[1] == "  [ ] Part"
-        assert labels[2] == "  [x] Finished"
-
-
-@sync
-async def test_menu_lists_all_todos_outside_a_todo_workspace(store):
-    store.add_task("A")
-    store.add_task("B")
     app = MenuApp(store, None)
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert [t.title for t in app.rows] == ["A", "B"]
+        rows = _rows(app)
+        assert [(t, m) for t, m, _ in rows] == [
+            ("Main", "1/2  resume"),
+            ("Part", ""),
+            ("Finished", "done"),
+            ("Other main", ""),
+        ]
+        assert "main" in rows[0][2] and "sub" in rows[1][2] and "done" in rows[2][2]
+        assert not any("[x]" in t or "[ ]" in t for t, _, _ in rows)
+
+
+@sync
+async def test_cursor_starts_on_current_workspace_task(store):
+    store.add_task("A")
+    b = store.add_task("B")
+    app = MenuApp(store, b.id)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app.selected().id == b.id
         assert str(app.query_one("#heading").render()) == "Todos"
+
+
+@sync
+async def test_titles_are_shown_literally(store):
+    store.add_task("fix [bug] now")
+    app = MenuApp(store, None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert _rows(app)[0][0] == "fix [bug] now"
 
 
 @sync
@@ -118,6 +138,24 @@ async def test_form_requires_title_and_esc_cancels(store):
 
 
 @sync
+async def test_add_subtask_goes_under_selected_subtasks_parent_and_is_selected(store):
+    main = store.add_task("Main")
+    store.add_task("First", parent_id=main.id)
+    store.add_task("Other")
+    app = MenuApp(store, None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one("#tasks").index = 1  # "First", a subtask of Main
+        await pilot.press("s")
+        await pilot.pause()
+        await pilot.press(*"Second")
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert [s.title for s in store.get(main.id).subtasks] == ["First", "Second"]
+        assert app.selected().title == "Second"
+
+
+@sync
 async def test_add_subtask_to_current_task(store):
     main = store.add_task("Main")
     app = MenuApp(store, main.id)
@@ -142,6 +180,8 @@ async def test_edit_prefills_and_saves(store):
         assert form.query_one("#title").value == "Main"
         assert form.query_one("#context").text == "old"
         assert form.query_one("#folder").value == "~/m"
+        assert "Settings: Main" in str(form.query_one("#heading").render())
+        assert "claude" in str(form.query_one("#agent").render())
         form.query_one("#title").value = "Main v2"
         await pilot.press("ctrl+s")
         await pilot.pause()
@@ -169,30 +209,46 @@ async def test_space_completes_selected_and_reopens_done_sub(store, calls, monke
 
 
 @sync
-async def test_open_closes_popup_on_success(store, calls):
+async def test_enter_opens_session_popup_for_selected_subtask_and_closes(store, calls):
+    main = store.add_task("Main")
+    sub = store.add_task("Part", parent_id=main.id)
+    app = MenuApp(store, None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one("#tasks").index = 1
+        await pilot.press("enter")
+        await pilot.pause()
+    assert calls == [("open", sub.id)]
+    assert app.opened == sub.id
+
+
+@sync
+async def test_enter_in_settings_form_does_not_open_a_session(store, calls):
     main = store.add_task("Main")
     app = MenuApp(store, main.id)
     async with app.run_test() as pilot:
-        await pilot.press("c")
+        await pilot.press("e")
         await pilot.pause()
-    assert calls == [("open", main.id)]
-    assert app.return_code == 0 or app.return_code is None
+        await pilot.press("enter")  # moves to the next field
+        await pilot.pause()
+        assert isinstance(app.screen, TaskForm)
+    assert calls == []
 
 
 @sync
 async def test_open_failure_is_reported_and_popup_stays(store, monkeypatch):
     main = store.add_task("Main")
 
-    def boom(store, task_id):
-        raise launcher.HerdrError("herdr not running")
+    def boom(task_id):
+        raise OSError("cannot start herdr")
 
-    monkeypatch.setattr(flows, "open_session", boom)
+    monkeypatch.setattr(launcher, "open_session_popup", boom)
     app = MenuApp(store, main.id)
     async with app.run_test() as pilot:
         await pilot.press("c")
         await pilot.pause()
         assert app.is_running
-        assert any("herdr not running" in str(n.message) for n in app._notifications)
+        assert any("cannot start herdr" in str(n.message) for n in app._notifications)
 
 
 @sync
@@ -233,7 +289,14 @@ async def test_sync_failure_is_a_warning_not_a_crash(store, monkeypatch):
         assert any("herdr was not updated" in str(n.message) for n in app._notifications)
 
 
-def test_sub_label_escapes_nothing_and_keeps_brackets():
+def test_row_meta():
     from task import Task
 
-    assert str(_sub_label(Task(id="1", title="fix [bug]", parent_id="p"))) == "  [ ] fix [bug]"
+    main = Task(id="m", title="M", session_id="s")
+    main.subtasks = [
+        Task(id="a", title="a", parent_id="m", done_at="t"),
+        Task(id="b", title="b", parent_id="m"),
+    ]
+    assert row_meta(main) == "1/2  resume"
+    assert row_meta(main.subtasks[0]) == "done"
+    assert row_meta(main.subtasks[1]) == ""

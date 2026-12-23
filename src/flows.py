@@ -187,9 +187,19 @@ def edit(store: Store, task_id: str, **fields) -> Task:
 # ---------------------------------------------------------------- open
 
 
-def open_session(store: Store, task_id: str) -> str:
-    """Show the task's agent session in herdr, starting or resuming it.
-    Returns launcher.open_row's outcome: "switched", "ready" or "waiting"."""
+@dataclass(frozen=True)
+class SessionLaunch:
+    """How to run a task's agent: the folder to start in and the command line."""
+
+    cwd: str
+    argv: list[str]
+
+
+def _prepare(store: Store, task_id: str) -> tuple[Task, Task, list[str], list[str]]:
+    """Get everything ready to start or resume a task's agent session: the
+    main task's folder and workspace, AGENTS.md, the context file, and the
+    session id (minted on first open, restored from the trash if needed).
+    Returns (main, task, folders, claude args)."""
     import context
     import sessions
     import sync
@@ -201,6 +211,7 @@ def open_session(store: Store, task_id: str) -> str:
     sub = None if task.is_main else task
 
     sync.sync_task(store, main)
+    main = _require(store, main.id)  # sync may have given it a folder
     folder = Path(sync.task_folder(main))
     context.ensure_agents_md(main)
     context_file = launcher.write_context(task.id, context.build_context(main, sub))
@@ -220,12 +231,21 @@ def open_session(store: Store, task_id: str) -> str:
         path = Path(extra).expanduser()
         if path.is_dir() and str(path) not in folders:
             folders.append(str(path))
+    return main, task, folders, launcher.claude_args(session_id, resume, context_file)
 
-    return launcher.open_row(
-        target_for(main, task),
-        folders,
-        launcher.claude_args(session_id, resume, context_file),
-    )
+
+def prepare_session(store: Store, task_id: str) -> SessionLaunch:
+    """The command that runs a task's Claude session in the popup: started in
+    the main task's folder, with the goal context and the task's session."""
+    _main, _task, folders, args = _prepare(store, task_id)
+    return SessionLaunch(folders[0], ["claude", *args])
+
+
+def open_session(store: Store, task_id: str) -> str:
+    """Show the task's agent session in a herdr tab, starting or resuming it.
+    Returns launcher.open_row's outcome: "switched", "ready" or "waiting"."""
+    main, task, folders, args = _prepare(store, task_id)
+    return launcher.open_row(target_for(main, task), folders, args)
 
 
 # ---------------------------------------------------------------- complete / delete

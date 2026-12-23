@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import time
@@ -362,3 +363,44 @@ def _spawn_terminal(command: list[str]) -> None:
         raise HerdrError("No terminal emulator found. Set $TERMINAL.")
     flag = "--" if os.path.basename(term) == "gnome-terminal" else "-e"
     subprocess.Popen([term, flag, *command], start_new_session=True)
+
+
+# ---------------------------------------------------------------- session popup
+
+# The plugin pane entrypoint (herdr-plugin.toml) that runs `todo session`.
+PLUGIN_ID = "todo-tui"
+SESSION_ENTRYPOINT = "session"
+
+
+def session_popup_command(task_id: str, attempts: int = 25, pause: float = 0.2) -> list[str]:
+    """Shell command that opens the task's session popup. herdr shows one
+    popup at a time and refuses a new one (ui_busy) while the todo menu popup
+    is still closing, so it retries for a few seconds."""
+    if not task_id.replace("-", "").isalnum():
+        raise ValueError(f"bad task id {task_id!r}")
+    open_cmd = " ".join(
+        [
+            shlex.quote(herdr_binary()),
+            "plugin", "pane", "open", "--plugin", PLUGIN_ID,
+            "--entrypoint", SESSION_ENTRYPOINT,
+            "--env", shlex.quote(f"TODO_TUI_TASK={task_id}"),
+        ]
+    )  # fmt: skip
+    script = (
+        f"i=0; while [ $i -lt {attempts} ]; do "
+        f"{open_cmd} >/dev/null 2>&1 && exit 0; "
+        f"i=$((i+1)); sleep {pause}; done; exit 1"
+    )
+    return ["sh", "-c", script]
+
+
+def open_session_popup(task_id: str) -> None:
+    """Open the task's session popup in the background, so the calling popup
+    can exit first."""
+    subprocess.Popen(
+        session_popup_command(task_id),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )

@@ -8,9 +8,13 @@ plugin reports on the workspace:
     $progress   "2/5" (done/all subtasks), plus the main task's own agent
                 status when it is working or blocked ("2/5 · working"). With no
                 subtasks it is just the status, or empty.
-    $s1..$s15   one line per subtask: "[x] title" or "[ ] title", plus
+    $s1..$s15   one line per subtask: the title, indented, with a trailing
+                DONE_MARK when done (dimmed by the sidebar rules), plus
                 " · working" / " · blocked" while that subtask's agent is busy.
                 With more than 15 subtasks, $s15 becomes "+N more".
+
+herdr strips leading spaces from token values, so the indent is made of
+U+2800 (braille blank): it renders as empty space but is not whitespace.
 
 herdr hides a sidebar row whose tokens are all unset, so an entry is exactly as
 tall as its subtask list. Empty token values are cleared rather than set.
@@ -93,6 +97,11 @@ def _busy(status: str | None) -> str | None:
     return status if status in BUSY else None
 
 
+# Subtask lines: indent herdr won't strip, and the done marker the rules dim.
+SUB_INDENT = "\u2800\u2800"
+DONE_MARK = "\u2713"
+
+
 def sidebar_tokens(main: Task, agent_status: dict[str, str]) -> dict[str, str]:
     """All sidebar tokens for one main task. Always returns every key in
     ALL_TOKENS; an empty value means "clear this token".
@@ -111,7 +120,7 @@ def sidebar_tokens(main: Task, agent_status: dict[str, str]) -> dict[str, str]:
     for i, token in enumerate(SUB_TOKENS):
         if i < len(shown):
             sub = shown[i]
-            line = f"{'[x]' if sub.done else '[ ]'} {sub.title}"
+            line = f"{SUB_INDENT}{sub.title}" + (f" {DONE_MARK}" if sub.done else "")
             sub_busy = None if sub.done else _busy(agent_status.get(agent_name(sub)))
             if sub_busy:
                 line += f" · {sub_busy}"
@@ -119,7 +128,7 @@ def sidebar_tokens(main: Task, agent_status: dict[str, str]) -> dict[str, str]:
         else:
             tokens[token] = ""
     if len(subs) > MAX_SUB_LINES:
-        tokens[SUB_TOKENS[-1]] = f"+{len(subs) - len(shown)} more"
+        tokens[SUB_TOKENS[-1]] = f"{SUB_INDENT}+{len(subs) - len(shown)} more"
     return tokens
 
 
@@ -219,7 +228,7 @@ def rename_task_workspace(old_title: str, new_title: str) -> bool:
 
 def _sub_row(token: str) -> str:
     rules = (
-        '{ starts_with = "[x]", dim = true }, '
+        f'{{ contains = "{DONE_MARK}", dim = true }}, '
         f'{{ contains = "blocked", fg = "{BLOCKED_FG}", bold = true }}, '
         f'{{ contains = "working", fg = "{WORKING_FG}" }}'
     )

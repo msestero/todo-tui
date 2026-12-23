@@ -44,18 +44,18 @@ and run `herdr server reload-config`.
 
 ## Use
 
-- `prefix+t` opens the todo popup for the workspace you're in (or the whole list when you're not in a todo's workspace).
+- `prefix+t` opens the task picker: every todo with its subtasks indented under it, the cursor on the todo of the workspace you're in.
 - `prefix+a` adds a todo.
 
 In the popup:
 
 | Key | Action |
 |---|---|
+| `enter` / `c` | Open the selected task's Claude session in a popup |
+| `e` | Edit the selected task's settings |
 | `a` | Add a main todo |
-| `s` | Add a subtask to the current todo |
-| `e` | Edit the selected todo or subtask |
+| `s` | Add a subtask to the selected todo |
 | `space` | Check off (or un-check a subtask) |
-| `c` / `enter` | Open the selected task's Claude session |
 | `d` | Delete the selected task |
 | `esc` / `q` | Close |
 
@@ -63,7 +63,7 @@ A todo has a **title** (the goal every session on it works toward), an **initial
 
 ## How sessions work
 
-- Opening a task starts Claude in a tab of the todo's workspace (Claude left, a shell per folder right), or switches to it if it's already running. It resumes the task's session if it has one.
+- Opening a task runs its Claude session in a popup over the current workspace, started in the todo's folder. It resumes the task's session if it has one; close the popup with Claude's own exit (`/exit` or ctrl+d twice).
 - Every session is told the main todo's title as its goal, the initial context, the subtask it's working on, and the subtask checklist.
 - All sessions on a todo share `AGENTS.md` in the todo's folder: they read it to see what the others did and record their own progress there.
 - Checking off a subtask closes its tab and moves its session to the trash. Finishing the last subtask, or checking off the main todo, closes the workspace, trashes every session and removes the todo. Nothing closes while a Claude there is working or waiting on a question.

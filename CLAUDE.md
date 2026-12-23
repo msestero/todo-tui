@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-- **CLI:** `./todo <menu|add|sync|startup|event>` (bash launcher that execs `.venv/bin/python src/todo.py`)
+- **CLI:** `./todo <menu|add|sync|startup|event|session ID>` (bash launcher that execs `.venv/bin/python src/todo.py`)
 - **Run tests:** `.venv/bin/python -m pytest tests/`
 - **Lint / format:** `.venv/bin/ruff check src/ tests/` / `.venv/bin/ruff format src/ tests/`
 - **Install (dev):** `./install.sh` sets up `.venv`, installs runtime + dev deps, and wires up the git pre-commit hook. Then `herdr plugin link ~/Projects/todo-tui`.
@@ -26,7 +26,7 @@ UI-only changes that genuinely have no testable logic (pure CSS, label tweaks) d
 
 ## Architecture
 
-todo-tui is a herdr plugin (`herdr-plugin.toml`). herdr's own sidebar is the todo list: each main task is a herdr workspace labelled with its title, and its subtasks are rendered under it from workspace metadata tokens (`$progress`, `$s1`..`$s15`; empty tokens collapse). Popups (Textual apps in herdr `placement = "popup"` panes) are the only UI. There are no dates: only active tasks are stored.
+todo-tui is a herdr plugin (`herdr-plugin.toml`). herdr's own sidebar is the todo list: each main task is a herdr workspace labelled with its title, and its subtasks are rendered under it from workspace metadata tokens (`$progress`, `$s1`..`$s15`; empty tokens collapse). Popups (Textual apps in herdr `placement = "popup"` panes) are the only UI. The menu popup is a picker over every task and subtask (subtasks indented, status on the right, no checkboxes); `enter` closes it and opens the selected task's Claude in its own `session` popup (`todo session`, task id via `TODO_TUI_TASK`), `e` edits the task's settings. Sidebar subtask lines are indented with U+2800 because herdr strips leading spaces, and done ones end in a dimmed check mark. There are no dates: only active tasks are stored.
 
 | File | Contents |
 |------|----------|
@@ -38,7 +38,7 @@ todo-tui is a herdr plugin (`herdr-plugin.toml`). herdr's own sidebar is the tod
 | `src/sync.py` | Store -> herdr: workspace per main task, sidebar tokens, sidebar config block |
 | `src/launcher.py` | herdr CLI wrapper: workspaces, tabs, agents, metadata, open/close rows |
 | `src/import_json.py` | One-time import of the old JSON list |
-| `src/popup.py` | `MenuApp` and `TaskForm` (Textual) |
+| `src/popup.py` | `MenuApp` (task picker), `TaskRow`, `TaskForm` (settings) |
 | `src/todo.py` | CLI entry used by the plugin manifest |
 
 Plugin wiring (`herdr-plugin.toml`): `[[startup]]` runs `todo startup` (import once, purge expired trash, sync all); `[[events]]` on `pane.agent_status_changed` runs `todo event` (resync status lines); actions `menu` / `add` (and `open`, an alias) open the popup panes with the invoking workspace passed as `TODO_TUI_WORKSPACE`. Keys are bound in the user's `~/.config/herdr/config.toml` (`prefix+t` menu, `prefix+a` add). Manifest edits need `herdr plugin link` again; code edits are live.
@@ -47,6 +47,7 @@ Plugin wiring (`herdr-plugin.toml`): `[[startup]]` runs `todo startup` (import o
 
 - **Tasks.** A main task owns folders (first folder is the workspace cwd; default `~/TodoList/<slug>`), an agent kind (only `claude` today) and a session. A subtask has its own session as a tab in the parent's workspace and works in the parent's folders. Workspaces are found by label, so two main tasks with the same title share one; title edits rename the workspace.
 - **Agents are named `todo-<task id>`.** herdr reserves the name while Claude runs, so `herdr agent get todo-<id>` answers "is this task live, and in which tab".
+- **Session popup.** herdr shows one popup at a time, so `launcher.open_session_popup` runs a detached retry loop that opens the `session` pane once the picker has closed. Sessions in popups are not herdr agents, so they don't get herdr status tracking; `flows.open_session` (tab-based) still exists.
 - **Sessions are pre-bound.** First open mints a uuid and starts Claude with `--session-id`; later opens use `--resume`. Context goes in via `--append-system-prompt-file` (`~/.cache/todo-tui/context/<task id>.md`, rewritten on every open): herdr refuses agent arguments containing line breaks.
 - **Completion.** A subtask: tab closes, `done_at` set, session trashed; the last subtask completes the main. A main task: workspace closes, every session trashed, task deleted. Nothing happens while any Claude there is `working` or `blocked`.
 - **Trash.** `sessions.trash_session` moves `<id>.jsonl` and `<id>/` from every `~/.claude/projects/*` dir into `~/.local/share/todo-tui/trash/<id>/`. A trashed session id put on a new task is restored on save, and `--resume` from the new folder continues it there. `purge_expired` runs at startup (30 days).
